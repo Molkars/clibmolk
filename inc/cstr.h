@@ -14,6 +14,11 @@ int cstr_isdigits(const char *s);
 /// returns an error if `src` isn't a number or doesn't fit
 NODISCARD Error cstr_to_sizet(const char *src, size_t *dst);
 
+/// [cstr_to_sizet] in base `radix` (2 to 36, else `EINVAL`). Digits past 9 are
+/// letters, either case. No `0x`-style prefix: `"ff"` is 255 in radix 16 and
+/// `"0xff"` is not a number
+NODISCARD Error cstr_to_sizet_ex(const char *src, size_t *dst, int radix);
+
 /// Parses all of [src] into `*dst`: decimal only, no whitespace, no trailing
 /// text. `dst` is untouched on error. `EINVAL` if [src] (or [dst]) is null or
 /// isn't a number, `ERANGE` if it doesn't fit.
@@ -25,6 +30,17 @@ NODISCARD Error cstr_to_sizet(const char *src, size_t *dst);
 /// `cstr_to_<name>(const char *, T *)` for each (T, name) in CSTR_TO_TYPES, or
 /// let the destination pick: `cstr_to(src, &n)` (see below)
 #define CSTR_TO_TYPES(X)                                                       \
+  CSTR_TO_INT_TYPES(X)                                                         \
+  X(float, float)                                                              \
+  X(double, double)                                                            \
+  X(_Bool, bool)
+
+/// The integer subset of CSTR_TO_TYPES: these also get `_ex` (radix) parsers,
+/// `cstr_to_<name>_ex(const char *, T *, int radix)`. `radix` is 2 to 36
+/// (else `EINVAL`); digits past 9 are letters, either case; no `0x` prefix.
+/// Same sign, `EINVAL`, `ERANGE` and untouched-`dst` rules as `cstr_to_*`.
+/// `zstr_to_<name>_ex` and `String_to_<name>_ex` exist too
+#define CSTR_TO_INT_TYPES(X)                                                   \
   X(short, short)                                                              \
   X(unsigned short, ushort)                                                    \
   X(int, int)                                                                  \
@@ -32,14 +48,16 @@ NODISCARD Error cstr_to_sizet(const char *src, size_t *dst);
   X(long, long)                                                                \
   X(unsigned long, ulong)                                                      \
   X(long long, llong)                                                          \
-  X(unsigned long long, ullong)                                                \
-  X(float, float)                                                              \
-  X(double, double)                                                            \
-  X(_Bool, bool)
+  X(unsigned long long, ullong)
 
 #define CSTR_DECLARE_TO_(T, N) Error cstr_to_##N(const char *src, T *dst);
 CSTR_TO_TYPES(CSTR_DECLARE_TO_)
 #undef CSTR_DECLARE_TO_
+
+#define CSTR_DECLARE_TO_EX_(T, N)                                              \
+  Error cstr_to_##N##_ex(const char *src, T *dst, int radix);
+CSTR_TO_INT_TYPES(CSTR_DECLARE_TO_EX_)
+#undef CSTR_DECLARE_TO_EX_
 
 #define CSTR_TO_ASSOC_(T, N) T *: cstr_to_##N,
 /// `cstr_to(src, &dst)`: picks the parser from the type of `dst` at compile
@@ -110,11 +128,19 @@ int zstr_isdigits(zstr z);
 /// long `z` needs a copy that can't be allocated
 NODISCARD Error zstr_to_sizet(zstr z, size_t *dst);
 
+/// [zstr_to_sizet] in base `radix`, see [cstr_to_sizet_ex]
+NODISCARD Error zstr_to_sizet_ex(zstr z, size_t *dst, int radix);
+
 /// `zstr_to_<name>(zstr, T *)` for each (T, name) in CSTR_TO_TYPES, or let the
 /// destination pick: `zstr_to(z, &n)`
 #define ZSTR_DECLARE_TO_(T, N) Error zstr_to_##N(zstr z, T *dst);
 CSTR_TO_TYPES(ZSTR_DECLARE_TO_)
 #undef ZSTR_DECLARE_TO_
+
+#define ZSTR_DECLARE_TO_EX_(T, N)                                              \
+  Error zstr_to_##N##_ex(zstr z, T *dst, int radix);
+CSTR_TO_INT_TYPES(ZSTR_DECLARE_TO_EX_)
+#undef ZSTR_DECLARE_TO_EX_
 
 #define ZSTR_TO_ASSOC_(T, N) T *: zstr_to_##N,
 #define zstr_to(z, dst)                                                        \
@@ -180,72 +206,103 @@ int cstr_isdigits(const char *s) {
   return 1;
 }
 
-Error cstr_to_sizet(const char *src, size_t *dst) {
-  if (!dst)
-    return enew_printf(EINVAL, "dst is null");
-  if (!cstr_isdigits(src))
-    return enew_printf(EINVAL, "\"%s\" is not a number", src ? src : "(null)");
-
-  errno = 0;
-  char *end = NULL;
-  unsigned long long n = strtoull(src, &end, 10);
-  if (errno == ERANGE || n > SIZE_MAX)
-    return enew_printf(ERANGE, "\"%s\" is too large", src);
-
-  *dst = (size_t)n;
-  return eok();
+// value of a digit character in any radix (0-9, a-z, A-Z), or -1
+static int _cstrDigit(char c) {
+  if (c >= '0' && c <= '9')
+    return c - '0';
+  if (c >= 'a' && c <= 'z')
+    return c - 'a' + 10;
+  if (c >= 'A' && c <= 'Z')
+    return c - 'A' + 10;
+  return -1;
 }
 
-// ---- typed parsers ----
-
-// Checks the syntax of an integer and returns its magnitude. Signs only when
-// [allowSign]; *neg says whether there was a '-'
-static Error _cstrMagnitude(const char *src, bool allowSign, bool *neg,
-                            unsigned long long *mag) {
+// Checks the syntax of an integer in `radix` and returns its magnitude. Signs
+// only when [allowSign]; *neg says whether there was a '-'
+static Error _cstrMagnitude(const char *src, bool allowSign, int radix,
+                            bool *neg, unsigned long long *mag) {
+  if (radix < 2 || radix > 36)
+    return enew_printf(EINVAL, "radix %d is not between 2 and 36", radix);
   if (!src)
     return enew_printf(EINVAL, "\"(null)\" is not a number");
   const char *p = src;
   *neg = false;
   if (allowSign && (*p == '-' || *p == '+'))
     *neg = *p++ == '-';
-  if (!cstr_isdigits(p))
+  if (!*p)
     return enew_printf(EINVAL, "\"%s\" is not a number", src);
-  errno = 0;
-  *mag = strtoull(p, NULL, 10);
-  if (errno == ERANGE)
+  unsigned long long m = 0;
+  bool over = false;
+  for (; *p; p++) {
+    int d = _cstrDigit(*p);
+    if (d < 0 || d >= radix)
+      return enew_printf(EINVAL, "\"%s\" is not a number", src);
+    if (m > (ULLONG_MAX - (unsigned)d) / (unsigned)radix)
+      over = true; // keep scanning: bad syntax is EINVAL even past an overflow
+    else
+      m = m * (unsigned)radix + (unsigned)d;
+  }
+  if (over)
     return enew_printf(ERANGE, "\"%s\" is too large", src);
+  *mag = m;
   return eok();
 }
 
+Error cstr_to_sizet_ex(const char *src, size_t *dst, int radix) {
+  if (!dst)
+    return enew_printf(EINVAL, "dst is null");
+  bool neg;
+  unsigned long long n;
+  Error e = _cstrMagnitude(src, false, radix, &neg, &n);
+  if (!e.ok)
+    return e;
+  if (n > SIZE_MAX)
+    return enew_printf(ERANGE, "\"%s\" is too large", src);
+  *dst = (size_t)n;
+  return eok();
+}
+
+Error cstr_to_sizet(const char *src, size_t *dst) {
+  return cstr_to_sizet_ex(src, dst, 10);
+}
+
+// ---- typed parsers ----
+
 // signed: the magnitude must fit MAX (or MAX + 1 when negative)
 #define CSTR_SIGNED_(T, N, MIN, MAX)                                           \
-  Error cstr_to_##N(const char *src, T *dst) {                                 \
+  Error cstr_to_##N##_ex(const char *src, T *dst, int radix) {                 \
     if (!dst)                                                                  \
-      return enew_printf(EINVAL, "dst is null");                                      \
+      return enew_printf(EINVAL, "dst is null");                               \
     bool neg;                                                                  \
     unsigned long long mag;                                                    \
-    Error e = _cstrMagnitude(src, true, &neg, &mag);                           \
+    Error e = _cstrMagnitude(src, true, radix, &neg, &mag);                    \
     if (!e.ok)                                                                 \
       return e;                                                                \
     unsigned long long limit = (unsigned long long)(MAX) + (neg ? 1 : 0);      \
     if (mag > limit)                                                           \
-      return enew_printf(ERANGE, "\"%s\" is out of range for " #T, src);              \
+      return enew_printf(ERANGE, "\"%s\" is out of range for " #T, src);       \
     *dst = neg ? (T)(-(long long)(mag - 1) - 1) : (T)mag;                      \
     return eok();                                                              \
+  }                                                                            \
+  Error cstr_to_##N(const char *src, T *dst) {                                 \
+    return cstr_to_##N##_ex(src, dst, 10);                                     \
   }
 #define CSTR_UNSIGNED_(T, N, MAX)                                              \
-  Error cstr_to_##N(const char *src, T *dst) {                                 \
+  Error cstr_to_##N##_ex(const char *src, T *dst, int radix) {                 \
     if (!dst)                                                                  \
-      return enew_printf(EINVAL, "dst is null");                                      \
+      return enew_printf(EINVAL, "dst is null");                               \
     bool neg;                                                                  \
     unsigned long long mag;                                                    \
-    Error e = _cstrMagnitude(src, false, &neg, &mag);                          \
+    Error e = _cstrMagnitude(src, false, radix, &neg, &mag);                   \
     if (!e.ok)                                                                 \
       return e;                                                                \
     if (mag > (MAX))                                                           \
-      return enew_printf(ERANGE, "\"%s\" is out of range for " #T, src);              \
+      return enew_printf(ERANGE, "\"%s\" is out of range for " #T, src);       \
     *dst = (T)mag;                                                             \
     return eok();                                                              \
+  }                                                                            \
+  Error cstr_to_##N(const char *src, T *dst) {                                 \
+    return cstr_to_##N##_ex(src, dst, 10);                                     \
   }
 CSTR_SIGNED_(short, short, SHRT_MIN, SHRT_MAX)
 CSTR_UNSIGNED_(unsigned short, ushort, USHRT_MAX)
@@ -554,15 +611,33 @@ static Error _zstrCopy(zstr z, char *stack, size_t cap, char **out) {
 CSTR_TO_TYPES(ZSTR_TO_)
 #undef ZSTR_TO_
 
-Error zstr_to_sizet(zstr z, size_t *dst) {
+#define ZSTR_TO_EX_(T, N)                                                      \
+  Error zstr_to_##N##_ex(zstr z, T *dst, int radix) {                          \
+    char stack[64], *s;                                                        \
+    Error e = _zstrCopy(z, stack, sizeof stack, &s);                           \
+    if (!e.ok)                                                                 \
+      return e;                                                                \
+    e = cstr_to_##N##_ex(s, dst, radix);                                       \
+    if (s != stack)                                                            \
+      free(s);                                                                 \
+    return e;                                                                  \
+  }
+CSTR_TO_INT_TYPES(ZSTR_TO_EX_)
+#undef ZSTR_TO_EX_
+
+Error zstr_to_sizet_ex(zstr z, size_t *dst, int radix) {
   char stack[64], *s;
   Error e = _zstrCopy(z, stack, sizeof stack, &s);
   if (!e.ok)
     return e;
-  e = cstr_to_sizet(s, dst);
+  e = cstr_to_sizet_ex(s, dst, radix);
   if (s != stack)
     free(s);
   return e;
+}
+
+Error zstr_to_sizet(zstr z, size_t *dst) {
+  return zstr_to_sizet_ex(z, dst, 10);
 }
 
 // Shared by zstrchr and zstrstr: `at` is where the `dn`-byte delimiter was
@@ -674,6 +749,42 @@ Error zstr_format(Writer w, const zstr *v, FormatSpec spec) {
 #include <string.h>
 
 #include "test.h"
+
+static void cstr_to_radix(void) {
+  int i;
+  assert(cstr_to_int_ex("ff", &i, 16).ok && i == 255);
+  assert(cstr_to_int_ex("FF", &i, 16).ok && i == 255);
+  assert(cstr_to_int_ex("-101", &i, 2).ok && i == -5);
+  assert(cstr_to_int_ex("z", &i, 36).ok && i == 35);
+  assert(cstr_to_int_ex("777", &i, 8).ok && i == 511);
+  assert(cstr_to_int_ex("12", &i, 10).ok && i == 12);
+  i = 7;
+  assert(cstr_to_int_ex("12", &i, 2).code == EINVAL && i == 7); // 2 not a bit
+  assert(cstr_to_int_ex("0xff", &i, 16).code == EINVAL);          // no prefix
+  assert(cstr_to_int_ex("ff", &i, 1).code == EINVAL);
+  assert(cstr_to_int_ex("ff", &i, 37).code == EINVAL);
+  assert(cstr_to_int_ex("ff", &i, 0).code == EINVAL);
+  assert(cstr_to_int_ex("", &i, 16).code == EINVAL);
+  assert(cstr_to_int_ex("-", &i, 16).code == EINVAL);
+  assert(cstr_to_int_ex(NULL, &i, 16).code == EINVAL);
+  assert(cstr_to_int_ex("1", NULL, 16).code == EINVAL);
+  assert(cstr_to_int_ex("7fffffff", &i, 16).ok && i == INT_MAX);
+  assert(cstr_to_int_ex("-80000000", &i, 16).ok && i == INT_MIN);
+  assert(cstr_to_int_ex("80000000", &i, 16).code == ERANGE);
+  unsigned long long u;
+  assert(cstr_to_ullong_ex("ffffffffffffffff", &u, 16).ok && u == ULLONG_MAX);
+  assert(cstr_to_ullong_ex("10000000000000000", &u, 16).code == ERANGE);
+  assert(cstr_to_ullong_ex("1g0000000000000000", &u, 16).code == EINVAL);
+  size_t n;
+  assert(cstr_to_sizet_ex("zz", &n, 36).ok && n == 1295);
+  assert(cstr_to_sizet_ex("-1", &n, 10).code == EINVAL);
+  zstr z = {3, "ff!"};
+  z.len = 2;
+  assert(zstr_to_int_ex(z, &i, 16).ok && i == 255);
+  assert(zstr_to_sizet_ex(z, &n, 16).ok && n == 255);
+  z.len = 3;
+  assert(zstr_to_int_ex(z, &i, 16).code == EINVAL);
+}
 
 static void cstr_to_ints(void) {
   int i = 7;
@@ -1023,6 +1134,7 @@ static int cstr_tests(void) {
   static const TestCase tests[] = {
       T(cstr_digits),
       T(cstr_sizet),
+      T(cstr_to_radix),
       T(cstr_to_ints),
       T(cstr_to_floats),
       T(cstr_to_bools),

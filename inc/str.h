@@ -178,6 +178,9 @@ int String_isdigits(const String *s);
 /// if it doesn't fit in a `size_t`
 NODISCARD Error String_to_sizet(const String *s, size_t *dst);
 
+/// [String_to_sizet] in base `radix` (2 to 36), see [cstr_to_sizet_ex]
+NODISCARD Error String_to_sizet_ex(const String *s, size_t *dst, int radix);
+
 /// `String_to_<name>(const String *, T *)` for each (T, name) in CSTR_TO_TYPES:
 /// the same strict parsers as `cstr_to_<name>` (decimal, no whitespace, no
 /// trailing text, `dst` untouched on error). A String with an embedded NUL is
@@ -185,6 +188,13 @@ NODISCARD Error String_to_sizet(const String *s, size_t *dst);
 #define STRING_DECLARE_TO_(T, N) Error String_to_##N(const String *s, T *dst);
 CSTR_TO_TYPES(STRING_DECLARE_TO_)
 #undef STRING_DECLARE_TO_
+
+/// `String_to_<name>_ex(const String *, T *, int radix)` for the integer types
+/// (CSTR_TO_INT_TYPES), see [cstr_to_sizet_ex]
+#define STRING_DECLARE_TO_EX_(T, N)                                            \
+  Error String_to_##N##_ex(const String *s, T *dst, int radix);
+CSTR_TO_INT_TYPES(STRING_DECLARE_TO_EX_)
+#undef STRING_DECLARE_TO_EX_
 
 #define STRING_TO_ASSOC_(T, N) T *: String_to_##N,
 /// `String_to(&s, &dst)`: like `cstr_to`, picks the parser from the type of
@@ -418,6 +428,25 @@ Error String_to_sizet(const String *s, size_t *dst) {
   }
 CSTR_TO_TYPES(STRING_TO_)
 #undef STRING_TO_
+
+#define STRING_TO_EX_(T, N)                                                    \
+  Error String_to_##N##_ex(const String *s, T *dst, int radix) {               \
+    assert(s && "string is null");                                             \
+    const char *c = String_cstr(s);                                            \
+    if (strlen(c) != s->len)                                                   \
+      return enew_printf(EINVAL, "\"%.*s\" is not a number", (int)s->len, c);  \
+    return cstr_to_##N##_ex(c, dst, radix);                                    \
+  }
+CSTR_TO_INT_TYPES(STRING_TO_EX_)
+#undef STRING_TO_EX_
+
+Error String_to_sizet_ex(const String *s, size_t *dst, int radix) {
+  assert(s && "string is null");
+  const char *c = String_cstr(s);
+  if (strlen(c) != s->len)
+    return enew_printf(EINVAL, "\"%.*s\" is not a number", (int)s->len, c);
+  return cstr_to_sizet_ex(c, dst, radix);
+}
 
 Error String_split(const String *s, Strings *out) {
   assert(s && "string is null");
@@ -1010,6 +1039,16 @@ static void str_to_sizet(void) {
   String_free(&s);
 }
 
+static void str_to_radix(void) {
+  String s = String_fromc("ff");
+  int i;
+  size_t n;
+  assert(String_to_int_ex(&s, &i, 16).ok && i == 255);
+  assert(String_to_sizet_ex(&s, &n, 16).ok && n == 255);
+  assert(String_to_int_ex(&s, &i, 10).code == EINVAL);
+  String_free(&s);
+}
+
 static void str_to_generic(void) {
   String s = String_fromc("-12");
   int i = 0;
@@ -1305,6 +1344,7 @@ static int str_tests(void) {
       T(str_split_on), T(str_split_on_s),
       T(str_split_on2), T(str_isdigits),
       T(str_to_sizet),
+      T(str_to_radix),
       T(str_to_generic),  T(str_to_sizet_errors),
   };
   size_t n = sizeof tests / sizeof *tests, passed = 0;
