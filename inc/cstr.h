@@ -126,6 +126,21 @@ NODISCARD Error zstrchr(zstr *s, int c, zstr *tok);
 /// (`EINVAL` if it is NULL or empty)
 NODISCARD Error zstrstr(zstr *s, const char *delim, zstr *tok);
 
+/// `strtok` for a `zstr`, without the hidden state or the writes: any byte of
+/// the NUL-terminated set `delims` separates tokens, and runs of delimiters
+/// (and leading or trailing ones) are skipped, so tokens are never empty:
+/// "  a, b;;c " with " ,;" is "a", "b", "c". `*s` is advanced past the token
+/// and one delimiter. `ENOENT` (`tok` empty) when only delimiters, or nothing,
+/// are left; `*s` is then advanced to the end. No static or global state: the
+/// position is only `*s`. If `tok` is `s`, `s` wins (it holds the rest). `EINVAL` for
+/// a NULL argument. An empty `delims` makes the whole of `*s` one token. A NUL
+/// byte in `s` is an ordinary byte, never a delimiter
+/// ```
+/// while (zstrtok(&s, " \t,", &t).ok)
+///   ...
+/// ```
+NODISCARD Error zstrtok(zstr *s, const char *delims, zstr *tok);
+
 #endif // MOLKIE_CSTR_H
 
 #if defined(MOLKIE_CSTR_IMPL) && !defined(MOLKIE_CSTR_IMPL_DONE)
@@ -525,6 +540,32 @@ Error zstrchr(zstr *s, int c, zstr *tok) {
   return _zstrSplit(s, at, 1, tok);
 }
 
+static int _zstrIsDelim(const char *delims, char c) {
+  return c && strchr(delims, c) != NULL;
+}
+
+Error zstrtok(zstr *s, const char *delims, zstr *tok) {
+  if (!s || !tok || !delims)
+    return enew(EINVAL, "zstrtok needs a string, a token and delimiters");
+  size_t n = s->p && s->len > 0 ? (size_t)s->len : 0, i = 0;
+  while (i < n && _zstrIsDelim(delims, s->p[i]))
+    i++;
+  if (i == n) {
+    if (s->p)
+      *s = (zstr){0, s->p + n};
+    *tok = (zstr){0, NULL};
+    return enew(ENOENT, "no more tokens");
+  }
+  size_t j = i;
+  while (j < n && !_zstrIsDelim(delims, s->p[j]))
+    j++;
+  char *p = s->p;
+  size_t used = j < n ? j + 1 : j;
+  *tok = (zstr){(int)(j - i), p + i};
+  *s = (zstr){(int)(n - used), p + used};
+  return eok();
+}
+
 Error zstrstr(zstr *s, const char *delim, zstr *tok) {
   if (!s || !tok || !delim || !*delim)
     return enew(EINVAL, "zstrstr needs a string, a token and a delimiter");
@@ -827,6 +868,33 @@ static void cstr_zstr_split(void) {
   assert(zstrstr(&c2, NULL, &t).code == EINVAL);
 }
 
+static void cstr_zstr_tok(void) {
+  zstr s = {10, "  a, b;;c "}, t;
+  assert(zstrtok(&s, " ,;", &t).ok && t.len == 1 && t.p[0] == 'a');
+  assert(zstrtok(&s, " ,;", &t).ok && t.len == 1 && t.p[0] == 'b');
+  assert(zstrtok(&s, " ,;", &t).ok && t.len == 1 && t.p[0] == 'c');
+  assert(s.len == 0);
+  assert(zstrtok(&s, " ,;", &t).code == ENOENT && t.len == 0);
+  zstr trail = {4, "a;;;"};
+  assert(zstrtok(&trail, ";", &t).ok && t.len == 1);
+  assert(zstrtok(&trail, ";", &t).code == ENOENT && trail.len == 0);
+  zstr only = {3, ",,,"};
+  assert(zstrtok(&only, ",", &t).code == ENOENT && only.len == 0);
+  zstr none = {5, "ab,cd"};
+  assert(zstrtok(&none, "", &t).ok && t.len == 5 && none.len == 0);
+  zstr nul = {3, "a\0b"}; // NUL is data even though strchr("..", 0) matches
+  assert(zstrtok(&nul, ",", &t).ok && t.len == 3);
+  zstr cut = {2, "a,b"}; // len bounds the search
+  assert(zstrtok(&cut, ",", &t).ok && t.len == 1 && cut.len == 0);
+  zstr al = {5, "x y z"};
+  assert(zstrtok(&al, " ", &al).ok && al.len == 3 && al.p[0] == 'y');
+  zstr e0 = {0, NULL};
+  assert(zstrtok(&e0, ",", &t).code == ENOENT);
+  assert(zstrtok(NULL, ",", &t).code == EINVAL);
+  assert(zstrtok(&s, ",", NULL).code == EINVAL);
+  assert(zstrtok(&s, NULL, &t).code == EINVAL);
+}
+
 static void cstr_zstr_to(void) {
   char raw[] = {'1', '2', '3', '4'}; // no NUL
   size_t n = 0;
@@ -881,6 +949,7 @@ static int cstr_tests(void) {
       T(cstr_null_args),
       T(cstr_zstr_format),
       T(cstr_zstr_split),
+      T(cstr_zstr_tok),
       T(cstr_zstr_to),
   };
   size_t n = sizeof tests / sizeof *tests, passed = 0;
