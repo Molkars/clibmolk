@@ -34,6 +34,13 @@ String String_fromc(const char *src);
 /// `z.p` or `len <= 0` gives an empty string. `buf` is null on alloc failure
 String String_fromz(zstr z);
 
+/// a `zstr` view of the contents of `s` (`len` bytes, NULs included), for
+/// `zstr_to_*` and tokenizing with `zstrchr`. Not a copy: it points into `s`,
+/// so it is invalid once `s` is grown, changed or freed. A NULL or
+/// buffer-less `s` gives an empty `zstr` (`len` 0, `p` NULL); a `len` over
+/// `INT_MAX` is cut to `INT_MAX`
+zstr String_zstr(String *s);
+
 // `{}` formatting: pass a String by address, `io_fprint(w, "{:>8}", &s)`. It
 // takes the same specs as a `char *` (width, fill, align, `.N` to truncate).
 // Don't also list String in IO_FORMAT_TYPES. `{}` prints the contents up to the
@@ -185,6 +192,7 @@ CSTR_TO_TYPES(STRING_DECLARE_TO_)
 #include <assert.h>
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -207,6 +215,12 @@ String String_fromc(const char *src) {
 
 String String_fromz(zstr z) {
   return z.p && z.len > 0 ? String_from(z.p, (size_t)z.len) : String_from("", 0);
+}
+
+zstr String_zstr(String *s) {
+  if (!s || !s->buf)
+    return (zstr){0, NULL};
+  return (zstr){s->len > INT_MAX ? INT_MAX : (int)s->len, s->buf};
 }
 
 Error String_format(Writer w, const String *s, FormatSpec spec) {
@@ -679,6 +693,24 @@ static void str_fromz(void) {
   s = String_fromz((zstr){4, NULL});
   assert(s.buf && s.len == 0);
   String_free(&s);
+}
+
+static void str_zstr(void) {
+  String s = String_from("12;a\0b", 6);
+  zstr z = String_zstr(&s), t;
+  assert(z.len == 6 && z.p == s.buf);
+  assert(zstrchr(&z, ';', &t).ok && t.len == 2 && t.p == s.buf);
+  int v;
+  assert(zstr_to_int(t, &v).ok && v == 12);
+  assert(zstrchr(&z, ';', &t).ok && t.len == 3 && !memcmp(t.p, "a\0b", 3));
+  String_free(&s);
+  z = String_zstr(&s); // freed: buffer-less
+  assert(z.len == 0 && z.p == NULL);
+  z = String_zstr(NULL);
+  assert(z.len == 0 && z.p == NULL);
+  s = String_empty();
+  z = String_zstr(&s);
+  assert(z.len == 0 && z.p == NULL);
 }
 
 static void str_format_debug(void) {
@@ -1223,6 +1255,7 @@ static int str_tests(void) {
       T(str_grow_overflow),
       T(str_format),
       T(str_fromz),
+      T(str_zstr),
       T(str_format_debug),
       T(str_eq),        T(str_trim),
       T(str_split),     T(str_split2),
