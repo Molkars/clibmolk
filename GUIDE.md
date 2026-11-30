@@ -44,18 +44,26 @@ Error log_to(Writer w, const char *fmt, ...) PRINTF_LIKE(2, 3);
 Anything that can fail returns `Error`. Check `.ok`.
 
 ```c
-Error e = enew(EINVAL, "bad id %d", 3);   // code + message
-Error e = eerrno("open %s", path);        // code=errno, msg "open x: strerror"
+Error e = enew_printf(EINVAL, "bad id %d", 3);   // code + message
+Error e = eerrno_printf("open %s", path);        // code=errno, msg "open x: strerror"
+Error e = enew(EINVAL, "bad id {}", 3);          // same, `{}` style (needs io.h)
 return eok();
 ```
 
 - `msg` is 160 chars, truncated. `code` is errno or your own.
 - `etry(expr)`: if `expr` failed, store it in `eret` (adds `file:line` ctx) and
   `goto end`. See "One way out" below.
-- `etry2(expr, "while %s", what)`: same, plus your message.
+- `etry2_printf(expr, "while %s", what)`: same, plus your message.
 - `ejoin(&e, later)`: keep the first error, drop `later` (frees its ctx). For
   cleanup that can fail without hiding the real error.
-- `ectx(&e, fmt, ...)`: add context by hand.
+- `ectx_printf(&e, fmt, ...)`: add context by hand.
+- **Two styles.** `enew`, `eerrno`, `ectx` and `etry2` come in a printf version
+  (`*_printf`, in err.h, takes `%` specifiers) and a `{}` version (the bare
+  names, taking `{}` placeholders, see "`{}` formatting"). err.h cannot see the
+  formatter, so the `{}` ones exist once `io.h` is included. Code that only
+  includes err.h (or array.h, btree.h) uses the `_printf` ones. A bad `{}`
+  format never fails the call: the message says `bad error format "..."`.
+  Careful: the same name with a `%d` string is no longer printf.
 - `efree(&e)`: free ctx chain. Needed only if you **swallow** a failure.
   If you return it, the caller owns it. Safe on ok, safe twice.
 - An `Error` with ctx owns heap memory: move it, don't copy it around.
@@ -237,6 +245,16 @@ Error Vec2_format(Writer w, const Vec2 *v, FormatSpec spec) {
 io_fprint(w, "at {}", &pos);
 ```
 
+Width and precision can come from arguments with `$`, placed before the value
+(width first, then precision): `io_print("{:>$.$}", 8, 3, name)`. A run of
+`n` dashes is `io_print("{:-<$}", n, "")`. The argument must be an integer type
+from 0 up (not `bool`/`char`), else `EINVAL` and nothing is written.
+
+The same `{}` is available wherever a printf-style function is: `cstr_format`,
+`cstr_sformat`, `String_print`, `Parser_fail`, and the four error constructors
+above. Each has a `%` twin (`cstr_printf`, `cstr_sprintf`, `String_printf`,
+`Parser_fail_printf`, `enew_printf`, ...), as `Wprintf` is to `io_fprint`.
+
 Formatters may be used directly: `int_format(w, &v, (FormatSpec){.width = 5})`
 (a zeroed `FormatSpec` is plain `{}`). `io_format_args(fmt, ...)` is the macro
 under `io_fprint`: it expands to `fmt, args, count`, the last three arguments of
@@ -334,10 +352,12 @@ on error.
 
 ```c
 char *s;
-etry(cstr_format(&s, "%s-%d", a, 3)); // malloc'd, you free(s)
+etry(cstr_printf(&s, "%s-%d", a, 3)); // malloc'd, you free(s)
+etry(cstr_format(&s, "{}-{}", a, 3)); // same, `{}` style
 
 char small[16];
-etry(cstr_sformat(small, sizeof small, "%d", x)); // error if it doesn't fit
+etry(cstr_sprintf(small, sizeof small, "%d", x)); // error if it doesn't fit
+etry(cstr_sformat(small, sizeof small, "{}", x)); // same, `{}` style
 ```
 
 ## str.h — growable String
@@ -347,7 +367,8 @@ String s = String_empty();           // allocates nothing, valid C string
 String t = String_fromc("hello");    // copy; buf NULL on alloc failure
 String_puts(&s, "a");                // appends; all return 0 on failure
 String_putc(&s, 'b');
-String_printf(&s, "%d", 7);
+String_printf(&s, "%d", 7);          // printf style, returns 0 on failure
+etry(String_print(&s, "{}", 7));     // `{}` style, returns Error, s untouched on failure
 String_cstr(&s);                     // never NULL
 String_eq(&s, "ab7");
 String_trim(&s);                     // in place
@@ -433,7 +454,7 @@ A piece of a String: `Parser_newBytes(&p, s.buf + from, len)`.
 | `Parser_peeks(p, "<=", "<")` / `Parser_takes` | the first listed string the input starts with, else `NULL` (longest first) |
 | `Parser_expectc` / `Parser_expects` | consume it or `EINVAL` |
 | `Parser_skipws`, `Parser_done`, `Parser_end` | skip whitespace; `done` also says if nothing is left; `end` fails if anything is |
-| `Parser_fail(p, code, fmt, ...)` | your own `Error`, with `at line:col` added |
+| `Parser_fail(p, code, fmt, ...)` / `Parser_fail_printf` | your own `Error`, with `at line:col` added (`{}` / `%` style) |
 | `Parser_skipblank`, `Parser_atLineEnd`, `Parser_expectNewline`, `Parser_p_line` | line-based formats: spaces/tabs only, `\n` or `\r\n`, the end of input ends a last line |
 | `Parser_p_list(p, ",", item, ctx)` | items separated by a string (NULL: whitespace) up to the end; `item` is `Error fn(Parser *, void *ctx)` |
 | `Parser_p_sizet`, `Parser_p(p, &x)` | a number; `Parser_p` picks the type from `&x` like `cstr_to` (int, double, bool, ...) |

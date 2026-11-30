@@ -233,7 +233,7 @@ Error btree_str_clone(void *dst, const void *src) {
   size_t n = strlen(s) + 1;
   char *copy = _btree_malloc(n);
   if (!copy)
-    return enew(ENOMEM, "out of memory copying a %zu byte key", n);
+    return enew_printf(ENOMEM, "out of memory copying a %zu byte key", n);
   memcpy(copy, s, n);
   *(const char **)dst = copy;
   return eok();
@@ -449,7 +449,7 @@ static Error _btree_reserve_for(const _btree_t *bt, const void *key,
   }
   if (!ok) {
     _btree_reserve_release(bt, r);
-    return enew(ENOMEM, "out of memory inserting into btree (%zu entries)",
+    return enew_printf(ENOMEM, "out of memory inserting into btree (%zu entries)",
                 bt->size);
   }
   Error e = _btree_key_copy(bt, r->key, key);
@@ -462,7 +462,7 @@ static Error _btree_reserve_for(const _btree_t *bt, const void *key,
   }
   if (!e.ok) {
     _btree_reserve_release(bt, r);
-    ectx(&e, "inserting into btree (%zu entries)", bt->size);
+    ectx_printf(&e, "inserting into btree (%zu entries)", bt->size);
     return e;
   }
   memcpy(r->value, value, bt->valueSize);
@@ -860,17 +860,17 @@ Error btree_extend_raw(_btree_t *bt, const _btree_t *other) {
   if (bt == other || !other->size)
     return eok();
   if (bt->keySize != other->keySize || bt->valueSize != other->valueSize)
-    return enew(EINVAL,
+    return enew_printf(EINVAL,
                 "btree sizes differ (key %zu vs %zu, value %zu vs %zu)",
                 bt->keySize, other->keySize, bt->valueSize, other->valueSize);
   if (bt->key_clone != other->key_clone || bt->key_free != other->key_free)
-    return enew(EINVAL, "btrees own their keys differently");
+    return enew_printf(EINVAL, "btrees own their keys differently");
   _btree_iter_t it = btree_iter_raw(other);
   size_t done = 0;
   while (btree_next_raw(&it)) {
     Error e = btree_insert_raw(bt, it.item, it.value);
     if (!e.ok)
-      return enew(e.code, "btree extend stopped after %zu of %zu entries: %s",
+      return enew_printf(e.code, "btree extend stopped after %zu of %zu entries: %s",
                   done, other->size, e.msg);
     done++;
   }
@@ -1280,7 +1280,7 @@ static void btree_str_remove_oom(void) {
 
 static Error btree_test_clone_fail(void *dst, const void *src) {
   (void)dst, (void)src;
-  return enew(EIO, "clone refused");
+  return enew_printf(EIO, "clone refused");
 }
 
 static void btree_clone_error(void) {

@@ -25,7 +25,7 @@ struct ErrCtx {
 /// Error read_thing(const char *path) {
 ///   FILE *f = fopen(path, "r");
 ///   if (!f)
-///     return eerrno("unable to open %s", path);
+///     return eerrno_printf("unable to open %s", path);
 ///   ...
 ///   return eok();
 /// }
@@ -49,15 +49,15 @@ typedef struct {
 NODISCARD Error eok(void);
 
 /// a failure with [code] and a printf-style message
-NODISCARD Error enew(int code, const char *fmt, ...) PRINTF_LIKE(2, 3);
+NODISCARD Error enew_printf(int code, const char *fmt, ...) PRINTF_LIKE(2, 3);
 
 /// a failure with `code = errno` and the message `fmt: strerror(errno)`
-NODISCARD Error eerrno(const char *fmt, ...) PRINTF_LIKE(1, 2);
+NODISCARD Error eerrno_printf(const char *fmt, ...) PRINTF_LIKE(1, 2);
 
 /// adds a printf-style context message to the failure [e], e.g.
-/// `ectx(&e, "while loading %s", path)`. Does nothing if [e] is ok. If the
+/// `ectx_printf(&e, "while loading %s", path)`. Does nothing if [e] is ok. If the
 /// allocation fails the context is silently dropped
-void ectx(Error *e, const char *fmt, ...) PRINTF_LIKE(2, 3);
+void ectx_printf(Error *e, const char *fmt, ...) PRINTF_LIKE(2, 3);
 
 /// frees the context chain of [e]. Safe on ok errors and to call twice. The
 /// error stays a failure: `ok`, `code` and `msg` are untouched, only `ctx` is
@@ -106,13 +106,13 @@ void ejoin(Error *e, Error later);
     }                                                                          \
   } while (0)
 
-/// like [etry], also adding a printf-style message: `etry2(f(), "while %s", s)`
-#define etry2(...) _etry2_impl(_ECAT(_etry_e_, __LINE__), __VA_ARGS__)
+/// like [etry], also adding a printf-style message: `etry2_printf(f(), "while %s", s)`
+#define etry2_printf(...) _etry2_impl(_ECAT(_etry_e_, __LINE__), __VA_ARGS__)
 #define _etry2_impl(v, expr, ...)                                              \
   do {                                                                         \
     Error v = (expr);                                                          \
     if (etry_check_(&v, __FILE__, __LINE__)) {                                 \
-      ectx(&v, __VA_ARGS__);                                                   \
+      ectx_printf(&v, __VA_ARGS__);                                                   \
       eret = v;                                                                \
       goto end;                                                                \
     }                                                                          \
@@ -305,7 +305,7 @@ static Error _fail(int code, bool withErrno, const char *fmt, va_list argp) {
   return e;
 }
 
-Error enew(int code, const char *fmt, ...) {
+Error enew_printf(int code, const char *fmt, ...) {
   va_list argp;
   va_start(argp, fmt);
   Error e = _fail(code, false, fmt, argp);
@@ -313,7 +313,7 @@ Error enew(int code, const char *fmt, ...) {
   return e;
 }
 
-Error eerrno(const char *fmt, ...) {
+Error eerrno_printf(const char *fmt, ...) {
   int code = errno; // before anything below can change it
   va_list argp;
   va_start(argp, fmt);
@@ -322,7 +322,7 @@ Error eerrno(const char *fmt, ...) {
   return e;
 }
 
-void ectx(Error *e, const char *fmt, ...) {
+void ectx_printf(Error *e, const char *fmt, ...) {
   if (e->ok)
     return;
   va_list argp;
@@ -415,7 +415,7 @@ void edefers_run_(EDefer *stack, size_t *n, Error *eret) {
 bool etry_check_(Error *e, const char *file, int line) {
   if (e->ok)
     return false;
-  ectx(e, "%s:%d", file, line);
+  ectx_printf(e, "%s:%d", file, line);
   return true;
 }
 
@@ -423,14 +423,14 @@ Error efprint(const Error *e, FILE *f) {
   if (e->ok)
     return eok();
   if (!f)
-    return enew(EINVAL, "file is null");
+    return enew_printf(EINVAL, "file is null");
   if (fputs("error: ", f) == EOF)
-    return eerrno("unable to write error");
+    return eerrno_printf("unable to write error");
   for (const ErrCtx *c = e->ctx; c; c = c->next)
     if (fprintf(f, "%s: ", c->msg) < 0)
-      return eerrno("unable to write error");
+      return eerrno_printf("unable to write error");
   if (fprintf(f, "%s\n", e->msg) < 0)
-    return eerrno("unable to write error");
+    return eerrno_printf("unable to write error");
   return eok();
 }
 #endif // MOLKIE_ERR_IMPL
@@ -454,7 +454,7 @@ static void err_ok(void) {
 }
 
 static void err_new(void) {
-  Error e = enew(7, "bad %s #%d", "thing", 3);
+  Error e = enew_printf(7, "bad %s #%d", "thing", 3);
   assert(!e.ok);
   ASSERT_EQ(e.code, 7);
   assert(!strcmp(e.msg, "bad thing #3"));
@@ -462,7 +462,7 @@ static void err_new(void) {
 
 static void err_errno(void) {
   errno = ENOENT;
-  Error e = eerrno("unable to open %s", "/nope");
+  Error e = eerrno_printf("unable to open %s", "/nope");
   assert(!e.ok);
   ASSERT_EQ(e.code, ENOENT);
   assert(!strcmp(e.msg, "unable to open /nope: No such file or directory"));
@@ -472,19 +472,19 @@ static void err_truncate(void) {
   char big[400];
   memset(big, 'x', sizeof big - 1);
   big[sizeof big - 1] = 0;
-  Error e = enew(1, "%s", big);
+  Error e = enew_printf(1, "%s", big);
   assert(!e.ok);
   ASSERT_EQ(strlen(e.msg), sizeof e.msg - 1);
 }
 
 static void err_ctx(void) {
   Error ok = eok();
-  ectx(&ok, "ignored"); // no-op on success
+  ectx_printf(&ok, "ignored"); // no-op on success
   assert(ok.ok && !ok.ctx);
 
-  Error e = enew(2, "boom");
-  ectx(&e, "reading %s", "a.txt");
-  ectx(&e, "step %d", 2);
+  Error e = enew_printf(2, "boom");
+  ectx_printf(&e, "reading %s", "a.txt");
+  ectx_printf(&e, "step %d", 2);
   assert(!e.ok);
   ASSERT_EQ(e.code, 2);
   assert(!strcmp(e.msg, "boom"));
@@ -506,13 +506,13 @@ static void err_errno_truncate(void) {
   memset(big, 'x', sizeof big - 1);
   big[sizeof big - 1] = 0;
   errno = ENOENT;
-  Error e = eerrno("%s", big); // no room left for ": strerror"
+  Error e = eerrno_printf("%s", big); // no room left for ": strerror"
   assert(!e.ok);
   ASSERT_EQ(e.code, ENOENT);
   ASSERT_EQ(strlen(e.msg), sizeof e.msg - 1);
 }
 
-static Error err_fails(void) { return enew(3, "inner"); }
+static Error err_fails(void) { return enew_printf(3, "inner"); }
 static Error err_try_user(void) {
   Error eret = eok();
   etry(err_fails());
@@ -521,7 +521,7 @@ end:
 }
 static Error err_try2_user(void) {
   Error eret = eok();
-  etry2(err_fails(), "while %s", "testing");
+  etry2_printf(err_fails(), "while %s", "testing");
 end:
   return eret;
 }
@@ -549,7 +549,7 @@ static Error err_closeA(int *a) {
 }
 static Error err_closeFail(int *a) {
   err_note(*a);
-  return enew(9, "close failed");
+  return enew_printf(9, "close failed");
 }
 static void err_voidNote(int *a) { err_note(*a); }
 
@@ -557,10 +557,10 @@ static void err_ejoin(void) {
   Error e = eok();
   ejoin(&e, eok());
   assert(e.ok);
-  ejoin(&e, enew(1, "first")); // an ok error adopts the later one
+  ejoin(&e, enew_printf(1, "first")); // an ok error adopts the later one
   assert(!e.ok && e.code == 1);
-  Error later = enew(2, "second");
-  ectx(&later, "ctx");
+  Error later = enew_printf(2, "second");
+  ectx_printf(&later, "ctx");
   ejoin(&e, later); // the first error wins; later one's ctx is freed
   assert(e.code == 1 && !strcmp(e.msg, "first"));
   efree(&e);
@@ -672,9 +672,9 @@ static void err_fprint(void) {
   assert(f);
   Error ok = eok();
   assert(efprint(&ok, f).ok);
-  Error e = enew(2, "boom");
-  ectx(&e, "reading %s", "a.txt");
-  ectx(&e, "step %d", 2);
+  Error e = enew_printf(2, "boom");
+  ectx_printf(&e, "reading %s", "a.txt");
+  ectx_printf(&e, "step %d", 2);
   assert(efprint(&e, f).ok);
   efree(&e);
   rewind(f);
@@ -684,7 +684,7 @@ static void err_fprint(void) {
   assert(!fgets(line, sizeof line, f)); // nothing for the ok error
   fclose(f);
 
-  Error bad = enew(1, "x");
+  Error bad = enew_printf(1, "x");
   assert(efprint(&bad, NULL).code == EINVAL);
 }
 

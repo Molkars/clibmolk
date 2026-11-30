@@ -116,11 +116,19 @@ void Parser_loc(Parser *p, size_t *line, size_t *col);
 
 // ---- expecting ------------------------------------------------------------
 
-/// Your own failure, with the position added: `code` and a printf-style
+/// Your own failure, with the position added: `code` and a printf-style (`%`)
 /// message, giving `<message> at line:col`. If a read error cut the input
-/// short, that one is returned instead, since it is the likelier cause
-NODISCARD Error Parser_fail(Parser *p, int code, const char *fmt, ...)
+/// short, that one is returned instead, since it is the likelier cause. For
+/// `{}` see [Parser_fail]
+NODISCARD Error Parser_fail_printf(Parser *p, int code, const char *fmt, ...)
     PRINTF_LIKE(3, 4);
+
+/// [Parser_fail_printf] with `{}` placeholders (see io.h):
+/// `Parser_fail(p, EINVAL, "unknown key {}", key)`
+#define Parser_fail(p, code, ...)                                              \
+  Parser_fail_((p), (code), io_format_args(__VA_ARGS__))
+NODISCARD Error Parser_fail_(Parser *p, int code, const char *fmt,
+                             const FormatArg *args, size_t nargs);
 
 /// consumes [c], or fails with `EINVAL` (`expected ')', found 'x' at 3:7`)
 NODISCARD Error Parser_expectc(Parser *p, char c);
@@ -290,7 +298,7 @@ static void _ppull(Parser *root) {
   if (!String_grow(&root->own, CHUNK)) {
     root->eof = 1;
     if (root->err.ok)
-      root->err = enew(ENOMEM, "parser: out of memory");
+      root->err = enew_printf(ENOMEM, "parser: out of memory");
     return;
   }
   size_t n = 0;
@@ -401,12 +409,12 @@ Error Parser_ioerr(Parser *p) {
 
 // (Parser_fail: the read error if there is one, else `code` and the message,
 // both with the position)
-Error Parser_fail(Parser *p, int code, const char *fmt, ...) {
+Error Parser_fail_printf(Parser *p, int code, const char *fmt, ...) {
   size_t line, col;
   Parser_loc(p, &line, &col);
   Error e = Parser_ioerr(p);
   if (!e.ok) {
-    ectx(&e, "reading input, at %zu:%zu", line, col);
+    ectx_printf(&e, "reading input, at %zu:%zu", line, col);
     return e;
   }
   char m[128];
@@ -414,7 +422,28 @@ Error Parser_fail(Parser *p, int code, const char *fmt, ...) {
   va_start(argp, fmt);
   vsnprintf(m, sizeof m, fmt, argp);
   va_end(argp);
-  return enew(code, "%s at %zu:%zu", m, line, col);
+  return enew_printf(code, "%s at %zu:%zu", m, line, col);
+}
+
+Error Parser_fail_(Parser *p, int code, const char *fmt, const FormatArg *args,
+                   size_t nargs) {
+  size_t line, col;
+  Parser_loc(p, &line, &col);
+  Error e = Parser_ioerr(p);
+  if (!e.ok) {
+    ectx_printf(&e, "reading input, at %zu:%zu", line, col);
+    return e;
+  }
+  char m[128];
+  Scratch sc = Scratch_init(m, sizeof m); // too long: cut, like the printf one
+  Error fe = io_format(Scratch_writer(&sc), fmt, args, nargs);
+  if (!fe.ok && fe.code != ENOSPC) {
+    efree(&fe);
+    return enew_printf(EINVAL, "bad error format \"%.50s\" at %zu:%zu", fmt,
+                       line, col);
+  }
+  efree(&fe);
+  return enew_printf(code, "%s at %zu:%zu", m, line, col);
 }
 
 // what is at the position, for a message
@@ -520,7 +549,7 @@ Error Parser_expectc(Parser *p, char c) {
   }
   char found[16];
   _pfound(p, found, sizeof found);
-  return Parser_fail(p, EINVAL, "expected '%c', found %s", c, found);
+  return Parser_fail_printf(p, EINVAL, "expected '%c', found %s", c, found);
 }
 
 Error Parser_expects(Parser *p, const char *s) {
@@ -532,7 +561,7 @@ Error Parser_expects(Parser *p, const char *s) {
   }
   char found[16];
   _pfound(p, found, sizeof found);
-  return Parser_fail(p, EINVAL, "expected \"%s\", found %s", s, found);
+  return Parser_fail_printf(p, EINVAL, "expected \"%s\", found %s", s, found);
 }
 
 int Parser_atLineEnd(Parser *p) {
@@ -545,7 +574,7 @@ Error Parser_expectNewline(Parser *p) {
   if (!Parser_atLineEnd(p)) {
     char found[16];
     _pfound(p, found, sizeof found);
-    return Parser_fail(p, EINVAL, "expected end of line, found %s", found);
+    return Parser_fail_printf(p, EINVAL, "expected end of line, found %s", found);
   }
   if (_pbyte(p, 0) == '\r')
     p->pos++;
@@ -559,7 +588,7 @@ Error Parser_end(Parser *p) {
   if (!Parser_eof(p)) {
     char found[16];
     _pfound(p, found, sizeof found);
-    return Parser_fail(p, EINVAL, "expected end of input, found %s", found);
+    return Parser_fail_printf(p, EINVAL, "expected end of input, found %s", found);
   }
   return Parser_ioerr(p);
 }
@@ -626,11 +655,11 @@ static Error _pnumtok(Parser *p, int kind, String *tok) {
   if (n == 0) {
     char found[16];
     _pfound(p, found, sizeof found);
-    return Parser_fail(p, EINVAL, "expected a %s, found %s",
+    return Parser_fail_printf(p, EINVAL, "expected a %s, found %s",
                   kind == 4 ? "bool" : "number", found);
   }
   if (!String_extend(tok, _pat(p), n))
-    return enew(ENOMEM, "parser: out of memory");
+    return enew_printf(ENOMEM, "parser: out of memory");
   return eok();
 }
 
@@ -639,7 +668,7 @@ static Error _pconv(Parser *p, Error e) {
   if (!e.ok) {
     size_t line, col;
     Parser_loc(p, &line, &col);
-    ectx(&e, "at %zu:%zu", line, col);
+    ectx_printf(&e, "at %zu:%zu", line, col);
   }
   return e;
 }
@@ -686,7 +715,7 @@ end:
     etry(Parser_p_##KIND(p, &v));                                              \
     if ((WIDE)(T)v != v) {                                                     \
       Parser_reset(p, mark);                                                   \
-      eret = Parser_fail(p, ERANGE, "number is out of range for " #T);         \
+      eret = Parser_fail_printf(p, ERANGE, "number is out of range for " #T);         \
       goto end;                                                                \
     }                                                                          \
     *out = (T)v;                                                               \
@@ -706,7 +735,7 @@ PARSER_FIXED_UNSIGNED(PARSER_DEFINE_UNSIGNED_)
 Error Parser_p_char(Parser *p, char *out) {
   assert(p && out && "null argument");
   if (!_pavail(p, 1))
-    return Parser_fail(p, EINVAL, "expected a character, found end of input");
+    return Parser_fail_printf(p, EINVAL, "expected a character, found end of input");
   *out = _pat(p)[0];
   p->pos++;
   return eok();
@@ -720,7 +749,7 @@ Error Parser_p_until(Parser *p, const char *stop, String *out) {
     if (stop && c && strchr(stop, c))
       break;
     if (!String_putc(out, c))
-      return enew(ENOMEM, "parser: out of memory");
+      return enew_printf(ENOMEM, "parser: out of memory");
     p->pos++;
   }
   return eok();
@@ -731,7 +760,7 @@ Error Parser_p_line(Parser *p, String *out) {
   String_reset(out);
   while (_pavail(p, 1) && _pat(p)[0] != '\n') {
     if (!String_putc(out, _pat(p)[0]))
-      return enew(ENOMEM, "parser: out of memory");
+      return enew_printf(ENOMEM, "parser: out of memory");
     p->pos++;
   }
   if (out->len && out->buf[out->len - 1] == '\r')
@@ -751,7 +780,7 @@ Error Parser_p_list(Parser *p, const char *sep, ParserItemFn *item,
     before = Parser_mark(p);
     etry(item(p, ctx));
     if (Parser_mark(p) == before) {
-      eret = Parser_fail(p, EINVAL, "list item consumed nothing");
+      eret = Parser_fail_printf(p, EINVAL, "list item consumed nothing");
       goto end;
     }
     afterSep = 0;
@@ -775,7 +804,7 @@ Error Parser_p_while(Parser *p, int (*pred)(int), String *out) {
     if (!pred((unsigned char)c))
       break;
     if (!String_putc(out, c))
-      return enew(ENOMEM, "parser: out of memory");
+      return enew_printf(ENOMEM, "parser: out of memory");
     p->pos++;
   }
   return eok();
@@ -791,12 +820,12 @@ Error Parser_group(Parser *p, Parser *sub, const char *start, const char *end) {
   if (!_pmatch(p, 0, start, sl)) {
     char found[16];
     _pfound(p, found, sizeof found);
-    return Parser_fail(p, EINVAL, "expected \"%s\", found %s", start, found);
+    return Parser_fail_printf(p, EINVAL, "expected \"%s\", found %s", start, found);
   }
   size_t i = sl, depth = 1;
   for (;;) {
     if (_pavail(p, i + 1) <= i)
-      return Parser_fail(p, EINVAL, "\"%s\" is never closed with \"%s\"", start,
+      return Parser_fail_printf(p, EINVAL, "\"%s\" is never closed with \"%s\"", start,
                     end);
     if (_pmatch(p, i, end, el)) {
       if (--depth == 0)
@@ -825,7 +854,7 @@ Error Parser_groupEnd(Parser *sub) {
   if (!Parser_eof(sub)) {
     char found[16];
     _pfound(sub, found, sizeof found);
-    return Parser_fail(sub, EINVAL, "unconsumed %s at the end of the group", found);
+    return Parser_fail_printf(sub, EINVAL, "unconsumed %s at the end of the group", found);
   }
   sub->parent->pos = sub->resume;
   return eok();
@@ -1199,7 +1228,7 @@ static Error rec_parse(Parser *p, Rec *out) {
   etry(Parser_groupEnd(&g));
   while (!Parser_done(p)) {
     if (out->n == 8) {
-      eret = Parser_fail(p, E2BIG, "too many numbers");
+      eret = Parser_fail_printf(p, E2BIG, "too many numbers");
       goto end;
     }
     etry(Parser_p_sizet(p, &out->nums[out->n++]));
@@ -1237,9 +1266,18 @@ static void parser_fail(void) {
   Parser_take1(&p);
   Parser_take1(&p);
   Parser_take1(&p);
-  Error e = Parser_fail(&p, E2BIG, "too many %s (%d)", "things", 3);
+  Error e = Parser_fail_printf(&p, E2BIG, "too many %s (%d)", "things", 3);
   ASSERT_EQ(e.code, E2BIG);
   assert(!strcmp(e.msg, "too many things (3) at 2:1"));
+  efree(&e);
+
+  e = Parser_fail(&p, E2BIG, "too many {} ({:>3})", "things", 3);
+  ASSERT_EQ(e.code, E2BIG);
+  assert(!strcmp(e.msg, "too many things (  3) at 2:1"));
+  efree(&e);
+  e = Parser_fail(&p, E2BIG, "{} {}", 1); // bad format
+  ASSERT_EQ(e.code, EINVAL);
+  assert(strstr(e.msg, "bad error format") && strstr(e.msg, "at 2:1"));
   efree(&e);
   Parser_free(&p);
 }
@@ -1417,7 +1455,7 @@ static Error parser_failing_read(void *ctx, char *buf, size_t n,
   (void)n;
   (void)nRead;
   (void)ctx;
-  return enew(EIO, "disk on fire");
+  return enew_printf(EIO, "disk on fire");
 }
 
 static void parser_read_error(void) {

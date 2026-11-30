@@ -158,14 +158,18 @@ Error eprint(const Error *e, Writer w);
 //   io_print("{:>8} | {:<#6x} | {:^7}", name, flags, true);
 //   io_println("done in {} ms", ms);   // same, plus a newline
 //
-// Placeholders: `{}` or `{:spec}`, with `{{` and `}}` for literal braces.
+// Placeholders: `{}` or `{:spec}`, with `{{` and `}}` for literal braces. Each
+// `$` takes one more argument (width first, then precision), placed before the
+// value being formatted. `{:-<$}` with `w, ""` is a run of `w` dashes.
 //   spec = [[fill]align][+][#][0][width][.precision][type]
 //   fill   any one byte (not `}`); align `<` `^` `>`
 //   +      always show a sign on numbers
 //   #      alternate form: 0x / 0o / 0b prefixes, always a decimal point
 //   0      pad numbers with zeros after the sign (overrides fill and align)
-//   width  minimum width in characters (UTF-8 aware)
-//   .prec  strings: max characters; floats: digits after the point
+//   width  minimum width in characters (UTF-8 aware); `$` takes it from an
+//          integer argument instead: `io_print("{:>$}", 8, name)`
+//   .prec  strings: max characters; floats: digits after the point; `.$` takes
+//          it from an integer argument, like `$`
 //   type   ints: `x` `X` `o` `b` (`d` is the default); `c` prints the integer
 //          as a character (UTF-8), which is how to print a `'x'` literal;
 //          floats: `e` `E` `f` `g` `G`; none = shortest text that round-trips;
@@ -232,6 +236,8 @@ typedef struct FormatArg {
   FormatFn *fn;
   bool byptr;
   bool isLongDouble;
+  bool isInt;      // an integer type (not bool or char): usable for `$`
+  long long ival;  // isInt: its value
   const void *ptr; // byptr: the object to format
   long double ld;  // isLongDouble: the value
   union {
@@ -248,6 +254,11 @@ typedef struct FormatArg {
   static inline FormatArg io_arg_##N(T v) {                                    \
     FormatArg a = {.fn = io_adapt_##N};                                        \
     a.val.v_##N = v;                                                           \
+    a.isInt = _Generic((T)0, short: 1, unsigned short: 1, int: 1,              \
+                       unsigned: 1, long: 1, unsigned long: 1,                 \
+                       long long: 1, unsigned long long: 1, default: 0);       \
+    a.ival = _Generic((T)0, IoCharPtr: 0, IoVoidPtr: 0, float: 0, double: 0,   \
+                      default: (long long)(v));                                \
     return a;                                                                  \
   }
 IO_BUILTIN_TYPES(IO_BUILTIN_ARG_)
@@ -407,6 +418,40 @@ Error io_formatln(Writer w, const char *fmt, const FormatArg *args,
 /// `io_println("x={}", x)`: `io_fprintln` to stdout
 #define io_println(...) io_fprintln(stdoutW, __VA_ARGS__)
 
+// ---------------------------------------------------------------------------
+// `{}` versions of the err.h constructors. err.h cannot see the formatter, so
+// it has the printf versions (`enew_printf`, `eerrno_printf`, `ectx_printf`,
+// `etry2_printf`); with io.h included you also get the same four with the bare
+// names, taking `{}` placeholders (see above). A bad format never fails the
+// call: the message becomes `bad error format "<fmt>": <why>`. Output longer
+// than `msg` is truncated, as for the printf versions
+// ---------------------------------------------------------------------------
+
+Error enew_format(int code, const char *fmt, const FormatArg *args,
+                  size_t nargs);
+Error eerrno_format(const char *fmt, const FormatArg *args, size_t nargs);
+void ectx_format(Error *e, const char *fmt, const FormatArg *args,
+                 size_t nargs);
+
+/// a failure with [code] and a `{}` message: `enew(EINVAL, "bad id {}", id)`
+#define enew(code, ...) enew_format((code), io_format_args(__VA_ARGS__))
+/// a failure with `code = errno` and the message `fmt: strerror(errno)`
+#define eerrno(...) eerrno_format(io_format_args(__VA_ARGS__))
+/// adds a `{}` context message to the failure [e]:
+/// `ectx(&e, "while loading {}", path)`
+#define ectx(e, ...) ectx_format((e), io_format_args(__VA_ARGS__))
+/// like [etry], also adding a `{}` message: `etry2(f(), "while {}", s)`
+#define etry2(...) _etry2f_impl(_ECAT(_etry_e_, __LINE__), __VA_ARGS__)
+#define _etry2f_impl(v, expr, ...)                                             \
+  do {                                                                         \
+    Error v = (expr);                                                          \
+    if (etry_check_(&v, __FILE__, __LINE__)) {                                 \
+      ectx(&v, __VA_ARGS__);                                                   \
+      eret = v;                                                                \
+      goto end;                                                                \
+    }                                                                          \
+  } while (0)
+
 #endif // MOLKIE_IO_H
 
 #if defined(MOLKIE_IO_IMPL) && !defined(MOLKIE_IO_IMPL_DONE)
@@ -414,12 +459,12 @@ Error io_formatln(Writer w, const char *fmt, const FormatArg *args,
 
 Error io_open(FILE **out, const char *path, const char *mode) {
   if (!out)
-    return enew(EINVAL, "out is null");
+    return enew_printf(EINVAL, "out is null");
   *out = NULL;
   if (!path)
-    return enew(EINVAL, "path is null");
+    return enew_printf(EINVAL, "path is null");
   if (!mode)
-    return enew(EINVAL, "mode is null");
+    return enew_printf(EINVAL, "mode is null");
 
   FILE *f;
   do {
@@ -429,7 +474,7 @@ Error io_open(FILE **out, const char *path, const char *mode) {
   if (!f) {
     if (!errno)
       errno = EIO;
-    return eerrno("unable to open %s", path);
+    return eerrno_printf("unable to open %s", path);
   }
   *out = f;
   return eok();
@@ -437,14 +482,14 @@ Error io_open(FILE **out, const char *path, const char *mode) {
 
 Error io_close(FILE *f) {
   if (!f)
-    return enew(EINVAL, "file is null");
+    return enew_printf(EINVAL, "file is null");
   // not retried on EINTR: the stream is gone after fclose, whatever it returns
   errno = 0;
   if (fclose(f) == 0)
     return eok();
   if (!errno)
     errno = EIO;
-  return eerrno("unable to close file");
+  return eerrno_printf("unable to close file");
 }
 
 Error io_write(FILE *f, const char *buf, size_t bufsz, size_t *nWritten) {
@@ -453,9 +498,9 @@ Error io_write(FILE *f, const char *buf, size_t bufsz, size_t *nWritten) {
     nWritten = &ignored;
   *nWritten = 0;
   if (!f)
-    return enew(EINVAL, "file is null");
+    return enew_printf(EINVAL, "file is null");
   if (!buf && bufsz)
-    return enew(EINVAL, "buf is null");
+    return enew_printf(EINVAL, "buf is null");
 
   while (*nWritten < bufsz) {
     errno = 0;
@@ -468,7 +513,7 @@ Error io_write(FILE *f, const char *buf, size_t bufsz, size_t *nWritten) {
     }
     if (!errno)
       errno = EIO;
-    return eerrno("unable to write file");
+    return eerrno_printf("unable to write file");
   }
   return eok();
 }
@@ -479,9 +524,9 @@ Error io_read(FILE *f, char *buf, size_t bufsz, size_t *nRead) {
     nRead = &ignored;
   *nRead = 0;
   if (!f)
-    return enew(EINVAL, "file is null");
+    return enew_printf(EINVAL, "file is null");
   if (!buf && bufsz)
-    return enew(EINVAL, "buf is null");
+    return enew_printf(EINVAL, "buf is null");
 
   while (*nRead < bufsz) {
     errno = 0;
@@ -495,23 +540,23 @@ Error io_read(FILE *f, char *buf, size_t bufsz, size_t *nRead) {
       }
       if (!errno)
         errno = EIO;
-      return eerrno("unable to read file");
+      return eerrno_printf("unable to read file");
     }
     errno = EIO; // short read with neither flag set should be impossible
-    return eerrno("short read without error or EOF");
+    return eerrno_printf("short read without error or EOF");
   }
   return eok();
 }
 
 Error io_flush(FILE *f) {
   if (!f)
-    return enew(EINVAL, "file is null");
+    return enew_printf(EINVAL, "file is null");
   errno = 0;
   if (fflush(f) == 0)
     return eok();
   if (!errno)
     errno = EIO;
-  return eerrno("unable to flush file");
+  return eerrno_printf("unable to flush file");
 }
 
 Error io_forward(FILE *dst, FILE *src) {
@@ -544,12 +589,12 @@ Error Wvprintf(Writer w, const char *fmt, va_list argp) {
   int n = vsnprintf(stack, sizeof stack, fmt, copy);
   va_end(copy);
   if (n < 0)
-    return enew(EINVAL, "unable to format \"%s\"", fmt);
+    return enew_printf(EINVAL, "unable to format \"%s\"", fmt);
   if ((size_t)n < sizeof stack)
     return Wwrite(w, stack, (size_t)n);
   char *heap = malloc((size_t)n + 1);
   if (!heap)
-    return enew(ENOMEM, "out of memory formatting %d bytes", n);
+    return enew_printf(ENOMEM, "out of memory formatting %d bytes", n);
   vsnprintf(heap, (size_t)n + 1, fmt, argp);
   Error e = Wwrite(w, heap, (size_t)n);
   free(heap);
@@ -583,7 +628,7 @@ void Scratch_reset(Scratch *s) {
 static Error _scratchWrite(void *p, const char *buf, size_t n) {
   Scratch *s = p;
   if (n && memchr(buf, 0, n)) // would end the C string early
-    return enew(EINVAL, "cannot write a NUL byte to a scratch buffer");
+    return enew_printf(EINVAL, "cannot write a NUL byte to a scratch buffer");
   size_t avail = s->cap - s->written - 1; // reserve NUL
   size_t take = n <= avail ? n : avail;
   if (take)
@@ -591,7 +636,7 @@ static Error _scratchWrite(void *p, const char *buf, size_t n) {
   s->written += take;
   s->buf[s->written] = 0;
   if (take < n)
-    return enew(ENOSPC, "scratch buffer full (%zu bytes)", s->cap - 1);
+    return enew_printf(ENOSPC, "scratch buffer full (%zu bytes)", s->cap - 1);
   return eok();
 }
 
@@ -707,7 +752,7 @@ static Error io_emit(Writer w, FormatSpec s, const char *pfx, size_t pfxn,
 }
 
 static Error io_badType(const char *what, FormatSpec s) {
-  return enew(EINVAL, "format type '%c' is not valid for %s", s.type, what);
+  return enew_printf(EINVAL, "format type '%c' is not valid for %s", s.type, what);
 }
 
 // ---- integers ----
@@ -716,7 +761,7 @@ static Error io_fmtUint(Writer w, FormatSpec s, bool neg,
                         unsigned long long mag) {
   if (s.type == 'c') { // the integer is a code point, written as UTF-8
     if (neg || mag > 0x10FFFF)
-      return enew(EINVAL, "{:c} needs a character code, got an integer out of range");
+      return enew_printf(EINVAL, "{:c} needs a character code, got an integer out of range");
     char u[4];
     size_t k = 0;
     if (mag < 0x80) {
@@ -899,12 +944,12 @@ static Error io_fmtFloat(Writer w, FormatSpec s, long double v, int kind) {
       int prec = s.hasPrecision ? s.precision : 6;
       int need = io_snprintfFloat(tmp, sizeof tmp, conv, s.alt, prec, v);
       if (need < 0)
-        return enew(EINVAL, "unable to format a float");
+        return enew_printf(EINVAL, "unable to format a float");
       n = (size_t)need;
       if (n >= sizeof tmp) { // huge values with %f
         heap = malloc(n + 1);
         if (!heap)
-          return enew(ENOMEM, "out of memory formatting a float");
+          return enew_printf(ENOMEM, "out of memory formatting a float");
         io_snprintfFloat(heap, n + 1, conv, s.alt, prec, v);
         text = heap;
       }
@@ -932,11 +977,13 @@ typedef struct {
   const char *lit; // a run of literal text, or NULL
   size_t litn;
   bool hasArg; // a placeholder (spec is filled in)
+  bool widthArg, precArg; // `$`: width / precision come from arguments
   FormatSpec spec;
 } IoTok;
 
 static Error io_parseSpec(const char *fmt, const char *s, size_t n,
-                          FormatSpec *out) {
+                          FormatSpec *out, bool *widthArg, bool *precArg) {
+  *widthArg = *precArg = false;
   FormatSpec r = {.fill = ' '};
   size_t i = 0;
   if (n >= 2 && strchr("<^>", s[1])) {
@@ -953,31 +1000,39 @@ static Error io_parseSpec(const char *fmt, const char *s, size_t n,
     r.alt = true, i++;
   if (i < n && s[i] == '0')
     r.zero = true, i++;
-  if (i < n && s[i] >= '0' && s[i] <= '9') {
+  if (i < n && s[i] == '$') {
+    *widthArg = true;
+    i++;
+  } else if (i < n && s[i] >= '0' && s[i] <= '9') {
     long v = 0;
     for (; i < n && s[i] >= '0' && s[i] <= '9' && v <= IO_MAX_DIM_; i++)
       v = v * 10 + (s[i] - '0');
     if (v > IO_MAX_DIM_)
-      return enew(EINVAL, "format width too large in \"%.60s\"", fmt);
+      return enew_printf(EINVAL, "format width too large in \"%.60s\"", fmt);
     r.width = (int)v;
   }
   if (i < n && s[i] == '.') {
     i++;
-    if (i >= n || s[i] < '0' || s[i] > '9')
-      return enew(EINVAL, "format precision has no digits in \"%.60s\"", fmt);
-    long v = 0;
-    for (; i < n && s[i] >= '0' && s[i] <= '9' && v <= IO_MAX_DIM_; i++)
-      v = v * 10 + (s[i] - '0');
-    if (v > IO_MAX_DIM_)
-      return enew(EINVAL, "format precision too large in \"%.60s\"", fmt);
     r.hasPrecision = true;
-    r.precision = (int)v;
+    if (i < n && s[i] == '$') {
+      *precArg = true;
+      i++;
+    } else {
+      if (i >= n || s[i] < '0' || s[i] > '9')
+        return enew_printf(EINVAL, "format precision has no digits in \"%.60s\"", fmt);
+      long v = 0;
+      for (; i < n && s[i] >= '0' && s[i] <= '9' && v <= IO_MAX_DIM_; i++)
+        v = v * 10 + (s[i] - '0');
+      if (v > IO_MAX_DIM_)
+        return enew_printf(EINVAL, "format precision too large in \"%.60s\"", fmt);
+      r.precision = (int)v;
+    }
   }
   if (i < n)
     r.type = s[i++];
   if (i < n || (r.type && !((r.type >= 'a' && r.type <= 'z') ||
                             (r.type >= 'A' && r.type <= 'Z') || r.type == '?')))
-    return enew(EINVAL, "invalid format spec \"%.*s\" in \"%.60s\"", (int)n, s,
+    return enew_printf(EINVAL, "invalid format spec \"%.*s\" in \"%.60s\"", (int)n, s,
                 fmt);
   *out = r;
   return eok();
@@ -992,7 +1047,7 @@ static Error io_nextTok(const char *fmt, const char **pp, IoTok *t) {
     return eok();
   if (*p == '}') {
     if (p[1] != '}')
-      return enew(EINVAL, "unmatched '}' in \"%.60s\"", fmt);
+      return enew_printf(EINVAL, "unmatched '}' in \"%.60s\"", fmt);
     t->lit = p, t->litn = 1;
     *pp = p + 2;
     return eok();
@@ -1012,22 +1067,32 @@ static Error io_nextTok(const char *fmt, const char **pp, IoTok *t) {
   }
   const char *close = strchr(p, '}');
   if (!close)
-    return enew(EINVAL, "unmatched '{' in \"%.60s\"", fmt);
+    return enew_printf(EINVAL, "unmatched '{' in \"%.60s\"", fmt);
   const char *inner = p + 1;
   size_t n = (size_t)(close - inner);
   if (n && *inner != ':')
-    return enew(EINVAL, "expected '}' or ':' after '{' in \"%.60s\"", fmt);
+    return enew_printf(EINVAL, "expected '}' or ':' after '{' in \"%.60s\"", fmt);
   t->hasArg = true;
   *pp = close + 1;
   if (!n)
-    return io_parseSpec(fmt, "", 0, &t->spec);
-  return io_parseSpec(fmt, inner + 1, n - 1, &t->spec);
+    return io_parseSpec(fmt, "", 0, &t->spec, &t->widthArg, &t->precArg);
+  return io_parseSpec(fmt, inner + 1, n - 1, &t->spec, &t->widthArg,
+                      &t->precArg);
+}
+
+// the argument for a `$` must be an integer in range
+static Error io_checkDim(const char *fmt, const FormatArg *a, const char *what) {
+  if (!a->isInt || a->ival < 0 || a->ival > IO_MAX_DIM_)
+    return enew_printf(EINVAL,
+                       "%s argument of \"%.60s\" must be an integer from 0 to %d",
+                       what, fmt, IO_MAX_DIM_);
+  return eok();
 }
 
 Error io_format(Writer w, const char *fmt, const FormatArg *args,
                 size_t nargs) {
   if (!fmt)
-    return enew(EINVAL, "format string is null");
+    return enew_printf(EINVAL, "format string is null");
   IoTok t;
   const char *p = fmt;
   size_t count = 0;
@@ -1038,11 +1103,27 @@ Error io_format(Writer w, const char *fmt, const FormatArg *args,
       return e;
     if (!t.lit && !t.hasArg)
       break;
-    count += t.hasArg;
+    count += t.hasArg ? 1u + t.widthArg + t.precArg : 0u;
   }
   if (count != nargs)
-    return enew(EINVAL, "\"%.60s\" has %zu placeholders but %zu arguments",
+    return enew_printf(EINVAL, "\"%.60s\" has %zu placeholders but %zu arguments",
                 fmt, count, nargs);
+
+  p = fmt; // the `$` arguments too, before anything is written
+  for (size_t next = 0;;) {
+    Error e = io_nextTok(fmt, &p, &t);
+    if (!e.ok)
+      return e;
+    if (!t.lit && !t.hasArg)
+      break;
+    if (!t.hasArg)
+      continue;
+    if (t.widthArg && !(e = io_checkDim(fmt, &args[next++], "width")).ok)
+      return e;
+    if (t.precArg && !(e = io_checkDim(fmt, &args[next++], "precision")).ok)
+      return e;
+    next++;
+  }
 
   p = fmt;
   for (size_t next = 0;;) {
@@ -1054,11 +1135,16 @@ Error io_format(Writer w, const char *fmt, const FormatArg *args,
       if (!e.ok)
         return e;
     } else if (t.hasArg) {
+      FormatSpec spec = t.spec;
+      if (t.widthArg)
+        spec.width = (int)args[next++].ival;
+      if (t.precArg)
+        spec.precision = (int)args[next++].ival;
       const FormatArg *a = &args[next++];
       const void *v = a->byptr ? a->ptr
                       : a->isLongDouble ? (const void *)&a->ld
                                         : (const void *)&a->val;
-      e = a->fn(w, v, t.spec);
+      e = a->fn(w, v, spec);
       if (!e.ok)
         return e;
     } else {
@@ -1073,6 +1159,74 @@ Error io_formatln(Writer w, const char *fmt, const FormatArg *args,
   if (!e.ok)
     return e;
   return Wputc(w, '\n');
+}
+
+// ---- `{}` error constructors ----
+
+static Error _countWrite(void *ctx, const char *buf, size_t n) {
+  (void)buf;
+  *(size_t *)ctx += n;
+  return eok();
+}
+
+// formats into [msg] (capacity [cap]): truncates, never fails. A bad format
+// leaves a message saying so
+static void _fmtMsg(char *msg, size_t cap, const char *fmt,
+                    const FormatArg *args, size_t nargs) {
+  Scratch s = Scratch_init(msg, cap);
+  Error e = io_format(Scratch_writer(&s), fmt, args, nargs);
+  if (!e.ok && e.code != ENOSPC)
+    snprintf(msg, cap, "bad error format \"%.50s\": %.80s",
+             fmt ? fmt : "(null)", e.msg);
+  efree(&e);
+}
+
+Error enew_format(int code, const char *fmt, const FormatArg *args,
+                  size_t nargs) {
+  Error e = {.ok = false, .code = code};
+  _fmtMsg(e.msg, sizeof e.msg, fmt, args, nargs);
+  return e;
+}
+
+Error eerrno_format(const char *fmt, const FormatArg *args, size_t nargs) {
+  int code = errno; // before anything below can change it
+  Error e = {.ok = false, .code = code};
+  _fmtMsg(e.msg, sizeof e.msg, fmt, args, nargs);
+  size_t len = strlen(e.msg);
+  snprintf(e.msg + len, sizeof e.msg - len, "%s%s", len ? ": " : "",
+           strerror(code));
+  return e;
+}
+
+void ectx_format(Error *e, const char *fmt, const FormatArg *args,
+                 size_t nargs) {
+  if (e->ok)
+    return;
+  size_t need = 0;
+  Error fe = io_format((Writer){_countWrite, &need}, fmt, args, nargs);
+  char bad[160];
+  if (!fe.ok) { // keep the context, saying what was wrong with it
+    snprintf(bad, sizeof bad, "bad error format \"%.50s\": %.80s",
+             fmt ? fmt : "(null)", fe.msg);
+    need = strlen(bad);
+  }
+  efree(&fe);
+  ErrCtx *c = malloc(sizeof *c + need + 1);
+  if (!c)
+    return; // dropped, same as ectx_printf
+  if (!fe.ok) {
+    memcpy(c->msg, bad, need + 1);
+  } else {
+    Scratch s = Scratch_init(c->msg, need + 1);
+    Error e2 = io_format(Scratch_writer(&s), fmt, args, nargs);
+    if (!e2.ok) { // can't happen: the same format just worked
+      efree(&e2);
+      free(c);
+      return;
+    }
+  }
+  c->next = e->ctx;
+  e->ctx = c;
 }
 
 #endif // MOLKIE_IO_IMPL
@@ -1110,9 +1264,9 @@ static void io_test_report(Error *e) { efprint(e, stdout); }
 // ok only if [e] failed with [code]; frees [e]
 static Error expect_fail(Error e, int code) {
   if (e.ok)
-    return enew(EINVAL, "expected errno %d, got success", code);
+    return enew_printf(EINVAL, "expected errno %d, got success", code);
   if (e.code != code) {
-    Error r = enew(EINVAL, "expected errno %d, got %d (%s)", code, e.code,
+    Error r = enew_printf(EINVAL, "expected errno %d, got %d (%s)", code, e.code,
                    e.msg);
     efree(&e);
     return r;
@@ -1125,7 +1279,7 @@ static Error expect_fail(Error e, int code) {
 #define expect(cond)                                                           \
   do {                                                                         \
     if (!(cond)) {                                                             \
-      eret = enew(EINVAL, "expected: %s", #cond);                              \
+      eret = enew_printf(EINVAL, "expected: %s", #cond);                              \
       goto end;                                                                \
     }                                                                          \
   } while (0)
@@ -1495,7 +1649,7 @@ static void io_writer_eprint(void) {
   assert(eprint(&ok, w).ok);
   assert(!strcmp(buf, "")); // nothing for success
 
-  Error e = enew(1, "boom");
+  Error e = enew_printf(1, "boom");
   assert(eprint(&e, w).ok);
   assert(!strcmp(buf, "error: boom\n"));
 }
@@ -1505,9 +1659,9 @@ static void io_writer_eprint_ctx(void) {
   Scratch s = Scratch_init(buf, sizeof buf);
   Writer w = Scratch_writer(&s);
 
-  Error e = enew(2, "boom");
-  ectx(&e, "reading %s", "a.txt");
-  ectx(&e, "step %d", 2);
+  Error e = enew_printf(2, "boom");
+  ectx_printf(&e, "reading %s", "a.txt");
+  ectx_printf(&e, "step %d", 2);
   assert(eprint(&e, w).ok);
   assert(!strcmp(buf, "error: step 2: reading a.txt: boom\n"));
   efree(&e);
@@ -1603,6 +1757,78 @@ static void io_copy_cases(void) {
     Error e_ = io_fprint(Scratch_writer(&s_), __VA_ARGS__);                    \
     assert(!e_.ok && e_.code == EINVAL && !b_[0]);                             \
   } while (0)
+
+static Error io_fmt_etry2_fails(void) {
+  Error eret = eok();
+  etry2(enew(ENOENT, "inner"), "while {} #{}", "loading", 3);
+end:
+  return eret;
+}
+
+// the `{}` error constructors, next to the printf ones
+static void io_err_ctors(void) {
+  Error e = enew(EINVAL, "bad id {} of {:>4}", 3, "ab");
+  assert(!e.ok);
+  ASSERT_EQ(e.code, EINVAL);
+  assert(!strcmp(e.msg, "bad id 3 of   ab"));
+  e = enew(ENOENT, "plain 100%");
+  assert(!strcmp(e.msg, "plain 100%"));
+
+  e = enew(EINVAL, "{}", "0123456789012345678901234567890123456789"
+                         "0123456789012345678901234567890123456789"
+                         "0123456789012345678901234567890123456789"
+                         "0123456789012345678901234567890123456789"
+                         "0123456789"); // longer than msg: truncated
+  assert(strlen(e.msg) == sizeof e.msg - 1);
+
+  e = enew(EINVAL, "{} {}", 1); // mismatch is not an escape from the Error
+  assert(!e.ok && e.code == EINVAL);
+  assert(strstr(e.msg, "bad error format \"{} {}\""));
+
+  errno = ENOENT;
+  e = eerrno("open {}", "x");
+  ASSERT_EQ(e.code, ENOENT);
+  assert(!strncmp(e.msg, "open x: ", 8));
+  assert(strstr(e.msg, strerror(ENOENT)));
+
+  ectx(&e, "while {}", "testing");
+  ectx(&e, "and {:>3}", 7);
+  assert(e.ctx && !strcmp(e.ctx->msg, "and   7"));
+  assert(e.ctx->next && !strcmp(e.ctx->next->msg, "while testing"));
+  ectx(&e, "{}"); // bad: kept, saying so
+  assert(strstr(e.ctx->msg, "bad error format"));
+  efree(&e);
+
+  Error ok = eok();
+  ectx(&ok, "ignored {}", 1);
+  assert(!ok.ctx);
+
+  e = io_fmt_etry2_fails();
+  assert(!e.ok);
+  ASSERT_EQ(e.code, ENOENT);
+  assert(e.ctx && !strcmp(e.ctx->next ? e.ctx->msg : "", "while loading #3"));
+  efree(&e);
+}
+
+// `$`: width / precision from integer arguments, before the value
+static void io_fmt_dollar(void) {
+  int w = 4;
+  FMT_IS("----", "{:-<$}", w, "");
+  FMT_IS("", "{:-<$}", 0, "");
+  FMT_IS("   ab|", "{:>$}|", 5, "ab");
+  FMT_IS("ab", "{:.$}", 2, "abc");
+  FMT_IS("    ab", "{:>$.$}", 6, 2, "abc");
+  FMT_IS("    3.14", "{:$.$f}", 8, 2, 3.14159);
+  FMT_IS("  7", "{:$}", 3L, 7);
+  FMT_IS("a   b", "{} {:>$}", "a", 3, "b");
+  FMT_IS("{x}   9", "{{x}} {:$}", 3u, 9);
+  FMT_BAD("ok{:$}", -1, "x");
+  FMT_BAD("ok{:$}", "x", "y");  // not an integer
+  FMT_BAD("ok{:$}", 1.5, "y");
+  FMT_BAD("ok{:$}", 3);         // the value is missing
+  FMT_BAD("ok{:$}", 2000000, "y"); // too wide
+  FMT_BAD("ok{:.$}", "x", "y");
+}
 
 static void io_fmt_text(void) {
   FMT_IS("", "");
@@ -1866,6 +2092,8 @@ static int io_tests(void) {
       T(io_reader_file),
       T(io_copy_cases),
       T(io_fmt_text),
+      T(io_fmt_dollar),
+      T(io_err_ctors),
       T(io_fmt_ints),
       T(io_fmt_text_args),
       T(io_fmt_floats),

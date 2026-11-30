@@ -80,11 +80,19 @@ int String_extend(String *s, const char *src, size_t n);
 /// appends the C string `src` to `s`. returns 0 on error
 int String_puts(String *s, const char *src);
 
-/// appends printf-style formatted text to `s`. returns 0 on error
+/// appends printf-style (`%`) formatted text to `s`. returns 0 on error. For
+/// `{}` see [String_print]
 int String_printf(String *s, const char *fmt, ...) PRINTF_LIKE(2, 3);
 
 /// like [String_printf], taking a `va_list`
 int String_vprintf(String *s, const char *fmt, va_list argp) PRINTF_LIKE(2, 0);
+
+/// [String_printf] with `{}` placeholders (see io.h): `String_print(&s, "{}:{}",
+/// name, n)`. Appends to `s` and returns an `Error`; on failure (bad format,
+/// out of memory) `s` is left as it was
+#define String_print(s, ...) String_print_((s), io_format_args(__VA_ARGS__))
+NODISCARD Error String_print_(String *s, const char *fmt, const FormatArg *args,
+                              size_t nargs);
 
 /// empties `s`, keeping its allocation
 void String_reset(String *s);
@@ -316,6 +324,24 @@ int String_vprintf(String *s, const char *fmt, va_list argp) {
   return 1;
 }
 
+static Error _StringAppend(void *ctx, const char *buf, size_t n) {
+  if (!String_extend(ctx, buf, n))
+    return enew_printf(ENOMEM, "unable to grow string by %zu bytes", n);
+  return eok();
+}
+
+Error String_print_(String *s, const char *fmt, const FormatArg *args,
+                    size_t nargs) {
+  assert(s && "string is null");
+  size_t len = s->len;
+  Error e = io_format((Writer){_StringAppend, s}, fmt, args, nargs);
+  if (!e.ok && s->buf) {
+    s->len = len; // all or nothing
+    s->buf[len] = 0;
+  }
+  return e;
+}
+
 int String_printf(String *s, const char *fmt, ...) {
   va_list argp;
   va_start(argp, fmt);
@@ -371,11 +397,11 @@ int String_isdigits(const String *s) {
 Error String_to_sizet(const String *s, size_t *dst) {
   assert(s && "string is null");
   if (!dst)
-    return enew(EINVAL, "dst is null");
+    return enew_printf(EINVAL, "dst is null");
   // String_isdigits is length-based, so an embedded NUL is rejected here
   // rather than silently ending the number
   if (!String_isdigits(s))
-    return enew(EINVAL, "\"%.*s\" is not a number", (int)s->len,
+    return enew_printf(EINVAL, "\"%.*s\" is not a number", (int)s->len,
                 String_cstr(s));
   return cstr_to_sizet(String_cstr(s), dst);
 }
@@ -387,7 +413,7 @@ Error String_to_sizet(const String *s, size_t *dst) {
     assert(s && "string is null");                                             \
     const char *c = String_cstr(s);                                            \
     if (strlen(c) != s->len)                                                   \
-      return enew(EINVAL, "\"%.*s\" is not a number", (int)s->len, c);         \
+      return enew_printf(EINVAL, "\"%.*s\" is not a number", (int)s->len, c);         \
     return cstr_to_##N(c, dst);                                                \
   }
 CSTR_TO_TYPES(STRING_TO_)
@@ -410,7 +436,7 @@ Error String_split(const String *s, Strings *out) {
     String word = String_from(w, (size_t)(p - w));
     if (!word.buf) {
       array_free0(out, String_free2);
-      return enew(ENOMEM, "out of memory splitting string");
+      return enew_printf(ENOMEM, "out of memory splitting string");
     }
     Error e = array_push(out, &word);
     if (!e.ok) {
@@ -464,11 +490,11 @@ static int _splitNext(_SplitIter *it, const char **tok, size_t *n) {
 static Error _splitFixed(const String *s, const char *delim, size_t dlen,
                          String *parts, size_t nparts) {
   if (!s)
-    return enew(EINVAL, "string is null");
+    return enew_printf(EINVAL, "string is null");
   if (!parts && nparts)
-    return enew(EINVAL, "parts is null");
+    return enew_printf(EINVAL, "parts is null");
   if (delim && !dlen)
-    return enew(EINVAL, "delimiter is empty");
+    return enew_printf(EINVAL, "delimiter is empty");
   for (size_t i = 0; i < nparts; i++)
     parts[i] = String_empty();
 
@@ -479,7 +505,7 @@ static Error _splitFixed(const String *s, const char *delim, size_t dlen,
   while (_splitNext(&it, &tok, &n))
     count++;
   if (count != nparts)
-    return enew(EINVAL, "expected %zu parts, found %zu", nparts, count);
+    return enew_printf(EINVAL, "expected %zu parts, found %zu", nparts, count);
 
   it = (_SplitIter){base, base + s->len, delim, dlen, 0};
   for (size_t i = 0; _splitNext(&it, &tok, &n); i++) {
@@ -489,7 +515,7 @@ static Error _splitFixed(const String *s, const char *delim, size_t dlen,
         String_free(&parts[j]);
       for (size_t j = 0; j < nparts; j++)
         parts[j] = String_empty();
-      return enew(ENOMEM, "out of memory splitting string");
+      return enew_printf(ENOMEM, "out of memory splitting string");
     }
   }
   return eok();
@@ -499,9 +525,9 @@ static Error _splitOn(const String *s, const char *delim, size_t dlen,
                       Strings *out) {
   assert(out && "out is null");
   if (!s)
-    return enew(EINVAL, "string is null");
+    return enew_printf(EINVAL, "string is null");
   if (!delim || !dlen)
-    return enew(EINVAL, "delimiter is null or empty");
+    return enew_printf(EINVAL, "delimiter is null or empty");
 
   const char *base = String_cstr(s), *tok;
   size_t n;
@@ -510,7 +536,7 @@ static Error _splitOn(const String *s, const char *delim, size_t dlen,
     String part = String_from(tok, n);
     if (!part.buf && n) {
       array_free0(out, String_free2);
-      return enew(ENOMEM, "out of memory splitting string");
+      return enew_printf(ENOMEM, "out of memory splitting string");
     }
     Error e = array_push(out, &part);
     if (!e.ok) {
@@ -528,7 +554,7 @@ Error String_splitOn(const String *s, const char *delim, Strings *out) {
 
 Error String_splitOnS(const String *s, const String *delim, Strings *out) {
   if (!delim)
-    return enew(EINVAL, "delimiter is null or empty");
+    return enew_printf(EINVAL, "delimiter is null or empty");
   return _splitOn(s, String_cstr(delim), delim->len, out);
 }
 
@@ -539,14 +565,14 @@ Error String_split2(const String *s, String *parts, size_t nparts) {
 Error String_splitOn2(const String *s, const char *delim, String *parts,
                       size_t nparts) {
   if (!delim)
-    return enew(EINVAL, "delimiter is null");
+    return enew_printf(EINVAL, "delimiter is null");
   return _splitFixed(s, delim, strlen(delim), parts, nparts);
 }
 
 Error String_splitOnS2(const String *s, const String *delim, String *parts,
                        size_t nparts) {
   if (!delim)
-    return enew(EINVAL, "delimiter is null");
+    return enew_printf(EINVAL, "delimiter is null");
   return _splitFixed(s, String_cstr(delim), delim->len, parts, nparts);
 }
 
@@ -577,7 +603,7 @@ Error FILE_readLines(FILE *f, Strings *lines) {
         line.buf[line.len] = 0;
       }
       if (!String_grow(&line, 0)) { // non-null buf even for an empty line
-        e = enew(ENOMEM, "out of memory reading line %zu", lines->len + 1);
+        e = enew_printf(ENOMEM, "out of memory reading line %zu", lines->len + 1);
         goto fail;
       }
       e = _pushLine(lines, &line);
@@ -585,12 +611,12 @@ Error FILE_readLines(FILE *f, Strings *lines) {
         goto fail;
       have = 0;
     } else if (!String_putc(&line, (char)c)) {
-      e = enew(ENOMEM, "out of memory reading line %zu", lines->len + 1);
+      e = enew_printf(ENOMEM, "out of memory reading line %zu", lines->len + 1);
       goto fail;
     }
   }
   if (ferror(f)) {
-    e = eerrno("unable to read after line %zu", lines->len);
+    e = eerrno_printf("unable to read after line %zu", lines->len);
     goto fail;
   }
 
@@ -609,10 +635,10 @@ fail:
 
 Error String_readAll(Reader r, size_t memmax, String *out) {
   if (!out)
-    return enew(EINVAL, "out is null");
+    return enew_printf(EINVAL, "out is null");
   String_reset(out);
   if (!r.read)
-    return enew(EINVAL, "reader is not initialised");
+    return enew_printf(EINVAL, "reader is not initialised");
 
   Error eret = eok();
   Error rerr = eok();
@@ -625,9 +651,9 @@ Error String_readAll(Reader r, size_t memmax, String *out) {
     rerr = Rread(r, chunk, want, &nRead);
     // keep what arrived even if the read then failed
     if (!String_extend(out, chunk, nRead) && rerr.ok)
-      rerr = enew(ENOMEM, "out of memory reading input");
+      rerr = enew_printf(ENOMEM, "out of memory reading input");
     if (rerr.ok && out->len > memmax)
-      rerr = enew(EFBIG, "input is larger than %zu bytes", memmax);
+      rerr = enew_printf(EFBIG, "input is larger than %zu bytes", memmax);
   } while (rerr.ok && nRead == want);
 
   if (!rerr.ok)
@@ -639,15 +665,15 @@ end:
 
 Error String_readFile(const char *path, size_t memmax, String *out) {
   if (!out)
-    return enew(EINVAL, "out is null");
+    return enew_printf(EINVAL, "out is null");
   String_reset(out);
   if (!path)
-    return enew(EINVAL, "path is null");
+    return enew_printf(EINVAL, "path is null");
 
   Error eret = eok();
   FILE *f = NULL;
   etry(io_open(&f, path, "rb"));
-  etry2(String_readAll(FILE_reader(f), memmax, out), "reading %s", path);
+  etry2_printf(String_readAll(FILE_reader(f), memmax, out), "reading %s", path);
 end:
   if (f)
     ejoin(&eret, io_close(f)); // the read error wins over a close error
@@ -669,6 +695,22 @@ end:
 #include <unistd.h>
 
 #include "test.h"
+
+static void str_print_braces(void) {
+  String s = String_empty();
+  assert(String_printf(&s, "%d|", 7));
+  Error e = String_print(&s, "{}:{:>3}", "ab", 5);
+  assert(e.ok);
+  assert(!strcmp(s.buf, "7|ab:  5"));
+  e = String_print(&s, "{} {}", 1); // bad format: s is left as it was
+  assert(!e.ok);
+  ASSERT_EQ(e.code, EINVAL);
+  efree(&e);
+  assert(s.len == 8 && !strcmp(s.buf, "7|ab:  5"));
+  e = String_print(&s, "x");
+  assert(e.ok && !strcmp(s.buf, "7|ab:  5x"));
+  String_free(&s);
+}
 
 static void str_format(void) {
   char b[64];
@@ -1150,7 +1192,7 @@ static Error str_failing_read(void *ctx, char *buf, size_t n, size_t *nRead) {
     *nRead = n;
     return eok();
   }
-  return enew(EIO, "boom");
+  return enew_printf(EIO, "boom");
 }
 
 static void str_readall(void) {
@@ -1254,6 +1296,7 @@ static int str_tests(void) {
       T(str_self_append),
       T(str_grow_overflow),
       T(str_format),
+      T(str_print_braces),
       T(str_fromz),
       T(str_zstr),
       T(str_format_debug),

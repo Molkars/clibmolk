@@ -24,8 +24,8 @@ dependencies must be defined somewhere in the program too.
 |------------|--------------------------|-----------------------------------------|
 | `attr.h`   | –                        | `PRINTF_LIKE`                           |
 | `test.h`   | –                        | tiny fork-per-test runner, `ASSERT_EQ`  |
-| `err.h`    | attr                     | `Error`, `enew`, `etry`, `efprint`, ... |
-| `io.h`     | attr, err                | EINTR-safe `FILE*` helpers, `Writer`, `Reader`, `{}` formatting (`io_fprint`) |
+| `err.h`    | attr                     | `Error`, `enew_printf`, `etry`, `efprint`, ... |
+| `io.h`     | attr, err                | EINTR-safe `FILE*` helpers, `Writer`, `Reader`, `{}` formatting (`io_fprint`), `{}` `enew`/`ectx`/... |
 | `array.h`  | err                      | typed growable array                    |
 | `btree.h`  | err                      | typed B-tree map; `btree_str_t` owns its keys |
 | `cstr.h`   | attr, err                | C-string helpers                        |

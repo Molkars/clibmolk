@@ -25,8 +25,8 @@ import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-USES = re.compile(r"\b(etry2?|edefer|edefer_void|erundefers|EDEFERS)\s*\(")
-FIRST = re.compile(r"\b(etry2?|edefer|edefer_void)\s*\(")
+USES = re.compile(r"\b(etry2?(?:_printf)?|edefer|edefer_void|erundefers|EDEFERS)\s*\(")
+FIRST = re.compile(r"\b(etry2?(?:_printf)?|edefer|edefer_void)\s*\(")
 KEYWORDS = {"return", "goto", "if", "else", "for", "while", "do", "switch",
             "case", "break", "continue", "sizeof", "typedef", "default"}
 DECL = re.compile(

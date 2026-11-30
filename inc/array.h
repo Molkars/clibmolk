@@ -110,26 +110,26 @@ static size_t _array_offset_of(const _array_t *a, const void *p) {
 Error array_grow_raw(_array_t *a, size_t n) {
   assert(a && "array is null");
   if (!a->esz)
-    return enew(EINVAL, "array has no element size (use array_empty/array_new)");
+    return enew_printf(EINVAL, "array has no element size (use array_empty/array_new)");
   if (n > SIZE_MAX - a->len)
-    return enew(ENOMEM, "array length overflow (%zu + %zu)", a->len, n);
+    return enew_printf(ENOMEM, "array length overflow (%zu + %zu)", a->len, n);
 
   size_t cap = a->cap;
   if (!cap)
     cap = 10;
   while (cap < a->len + n) {
     if (cap > SIZE_MAX / 2)
-      return enew(ENOMEM, "array capacity overflow (%zu)", cap);
+      return enew_printf(ENOMEM, "array capacity overflow (%zu)", cap);
     cap = cap * 2;
   }
   // `array_new(cap, T)` sets cap without allocating, so also allocate then
   if (cap > a->cap || !a->elements) {
     if (a->esz && cap > SIZE_MAX / a->esz)
-      return enew(ENOMEM, "array size overflow (%zu x %zu bytes)", cap,
+      return enew_printf(ENOMEM, "array size overflow (%zu x %zu bytes)", cap,
                         a->esz);
     void *p = realloc(a->elements, a->esz * cap);
     if (!p)
-      return enew(ENOMEM, "unable to allocate %zu x %zu bytes for array",
+      return enew_printf(ENOMEM, "unable to allocate %zu x %zu bytes for array",
                         cap, a->esz);
 
     a->elements = p;
@@ -157,7 +157,7 @@ Error array_extend_raw(_array_t *a, const _array_t *elems) {
   assert(a && "array is null");
   assert(elems && "elems is null");
   if (a->esz != elems->esz)
-    return enew(EINVAL, "element sizes differ (%zu vs %zu)", a->esz,
+    return enew_printf(EINVAL, "element sizes differ (%zu vs %zu)", a->esz,
                       elems->esz);
   if (!elems->len)
     return eok();

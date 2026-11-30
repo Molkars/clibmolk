@@ -49,14 +49,28 @@ CSTR_TO_TYPES(CSTR_DECLARE_TO_)
   _Generic((dst), CSTR_TO_TYPES(CSTR_TO_ASSOC_) struct cstr_no_parse_ *:       \
                cstr_to_int)((src), (dst))
 
-/// sets [out] to a malloc'd printf-style formatted string based on [fmt] and
-/// [...]. [out] is NULL on error
-NODISCARD Error cstr_format(char **out, const char *fmt, ...) PRINTF_LIKE(2, 3);
+/// sets [out] to a malloc'd printf-style (`%`) formatted string based on [fmt]
+/// and [...]. [out] is NULL on error. For `{}` see [cstr_format]
+NODISCARD Error cstr_printf(char **out, const char *fmt, ...) PRINTF_LIKE(2, 3);
 
 /// like `snprintf` into [s] (capacity [n]), but returns an error if the output
 /// doesn't fit or can't be formatted. [s] is always NUL-terminated when
 /// `n > 0`
-NODISCARD Error cstr_sformat(char *s, size_t n, const char *fmt, ...) PRINTF_LIKE(3, 4);
+NODISCARD Error cstr_sprintf(char *s, size_t n, const char *fmt, ...) PRINTF_LIKE(3, 4);
+
+/// [cstr_printf] with `{}` placeholders (see io.h): `cstr_format(&s, "{}-{:>3}",
+/// name, n)`. [out] is a malloc'd string you free, NULL on error. A formatted
+/// NUL byte (say from a `String`) is `EINVAL`: it can't be a C string
+#define cstr_format(out, ...) cstr_format_((out), io_format_args(__VA_ARGS__))
+NODISCARD Error cstr_format_(char **out, const char *fmt, const FormatArg *args,
+                             size_t nargs);
+
+/// [cstr_sprintf] with `{}` placeholders: `ENOSPC` if the output doesn't fit
+/// (what fits is kept, [s] stays NUL-terminated when `n > 0`)
+#define cstr_sformat(s, n, ...)                                                \
+  cstr_sformat_((s), (n), io_format_args(__VA_ARGS__))
+NODISCARD Error cstr_sformat_(char *s, size_t n, const char *fmt,
+                              const FormatArg *args, size_t nargs);
 
 /// The `{:?}` debug form of the `n` bytes at `src`: in double quotes, with
 /// escapes \0 \n \r \t \\ \" and \xNN (lowercase hex) for other bytes below
@@ -168,15 +182,15 @@ int cstr_isdigits(const char *s) {
 
 Error cstr_to_sizet(const char *src, size_t *dst) {
   if (!dst)
-    return enew(EINVAL, "dst is null");
+    return enew_printf(EINVAL, "dst is null");
   if (!cstr_isdigits(src))
-    return enew(EINVAL, "\"%s\" is not a number", src ? src : "(null)");
+    return enew_printf(EINVAL, "\"%s\" is not a number", src ? src : "(null)");
 
   errno = 0;
   char *end = NULL;
   unsigned long long n = strtoull(src, &end, 10);
   if (errno == ERANGE || n > SIZE_MAX)
-    return enew(ERANGE, "\"%s\" is too large", src);
+    return enew_printf(ERANGE, "\"%s\" is too large", src);
 
   *dst = (size_t)n;
   return eok();
@@ -189,17 +203,17 @@ Error cstr_to_sizet(const char *src, size_t *dst) {
 static Error _cstrMagnitude(const char *src, bool allowSign, bool *neg,
                             unsigned long long *mag) {
   if (!src)
-    return enew(EINVAL, "\"(null)\" is not a number");
+    return enew_printf(EINVAL, "\"(null)\" is not a number");
   const char *p = src;
   *neg = false;
   if (allowSign && (*p == '-' || *p == '+'))
     *neg = *p++ == '-';
   if (!cstr_isdigits(p))
-    return enew(EINVAL, "\"%s\" is not a number", src);
+    return enew_printf(EINVAL, "\"%s\" is not a number", src);
   errno = 0;
   *mag = strtoull(p, NULL, 10);
   if (errno == ERANGE)
-    return enew(ERANGE, "\"%s\" is too large", src);
+    return enew_printf(ERANGE, "\"%s\" is too large", src);
   return eok();
 }
 
@@ -207,7 +221,7 @@ static Error _cstrMagnitude(const char *src, bool allowSign, bool *neg,
 #define CSTR_SIGNED_(T, N, MIN, MAX)                                           \
   Error cstr_to_##N(const char *src, T *dst) {                                 \
     if (!dst)                                                                  \
-      return enew(EINVAL, "dst is null");                                      \
+      return enew_printf(EINVAL, "dst is null");                                      \
     bool neg;                                                                  \
     unsigned long long mag;                                                    \
     Error e = _cstrMagnitude(src, true, &neg, &mag);                           \
@@ -215,21 +229,21 @@ static Error _cstrMagnitude(const char *src, bool allowSign, bool *neg,
       return e;                                                                \
     unsigned long long limit = (unsigned long long)(MAX) + (neg ? 1 : 0);      \
     if (mag > limit)                                                           \
-      return enew(ERANGE, "\"%s\" is out of range for " #T, src);              \
+      return enew_printf(ERANGE, "\"%s\" is out of range for " #T, src);              \
     *dst = neg ? (T)(-(long long)(mag - 1) - 1) : (T)mag;                      \
     return eok();                                                              \
   }
 #define CSTR_UNSIGNED_(T, N, MAX)                                              \
   Error cstr_to_##N(const char *src, T *dst) {                                 \
     if (!dst)                                                                  \
-      return enew(EINVAL, "dst is null");                                      \
+      return enew_printf(EINVAL, "dst is null");                                      \
     bool neg;                                                                  \
     unsigned long long mag;                                                    \
     Error e = _cstrMagnitude(src, false, &neg, &mag);                          \
     if (!e.ok)                                                                 \
       return e;                                                                \
     if (mag > (MAX))                                                           \
-      return enew(ERANGE, "\"%s\" is out of range for " #T, src);              \
+      return enew_printf(ERANGE, "\"%s\" is out of range for " #T, src);              \
     *dst = (T)mag;                                                             \
     return eok();                                                              \
   }
@@ -247,19 +261,19 @@ CSTR_UNSIGNED_(unsigned long long, ullong, ULLONG_MAX)
 // float syntax: strtod also takes leading spaces and hex floats; we don't
 static Error _cstrFloatSyntax(const char *src) {
   if (!src)
-    return enew(EINVAL, "\"(null)\" is not a number");
+    return enew_printf(EINVAL, "\"(null)\" is not a number");
   const char *p = src;
   if (*p == '-' || *p == '+')
     p++;
   if (!*p || isspace((unsigned char)*p) ||
       (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')))
-    return enew(EINVAL, "\"%s\" is not a number", src);
+    return enew_printf(EINVAL, "\"%s\" is not a number", src);
   return eok();
 }
 
 Error cstr_to_double(const char *src, double *dst) {
   if (!dst)
-    return enew(EINVAL, "dst is null");
+    return enew_printf(EINVAL, "dst is null");
   Error e = _cstrFloatSyntax(src);
   if (!e.ok)
     return e;
@@ -267,16 +281,16 @@ Error cstr_to_double(const char *src, double *dst) {
   char *end;
   double v = strtod(src, &end);
   if (end == src || *end)
-    return enew(EINVAL, "\"%s\" is not a number", src);
+    return enew_printf(EINVAL, "\"%s\" is not a number", src);
   if (errno == ERANGE && isinf(v)) // underflow is fine, overflow isn't
-    return enew(ERANGE, "\"%s\" is out of range for double", src);
+    return enew_printf(ERANGE, "\"%s\" is out of range for double", src);
   *dst = v;
   return eok();
 }
 
 Error cstr_to_float(const char *src, float *dst) {
   if (!dst)
-    return enew(EINVAL, "dst is null");
+    return enew_printf(EINVAL, "dst is null");
   Error e = _cstrFloatSyntax(src);
   if (!e.ok)
     return e;
@@ -284,22 +298,22 @@ Error cstr_to_float(const char *src, float *dst) {
   char *end;
   float v = strtof(src, &end);
   if (end == src || *end)
-    return enew(EINVAL, "\"%s\" is not a number", src);
+    return enew_printf(EINVAL, "\"%s\" is not a number", src);
   if (errno == ERANGE && isinf(v))
-    return enew(ERANGE, "\"%s\" is out of range for float", src);
+    return enew_printf(ERANGE, "\"%s\" is out of range for float", src);
   *dst = v;
   return eok();
 }
 
 Error cstr_to_bool(const char *src, _Bool *dst) {
   if (!dst)
-    return enew(EINVAL, "dst is null");
+    return enew_printf(EINVAL, "dst is null");
   if (src && !strcmp(src, "true"))
     *dst = 1;
   else if (src && !strcmp(src, "false"))
     *dst = 0;
   else
-    return enew(EINVAL, "\"%s\" is not true or false", src ? src : "(null)");
+    return enew_printf(EINVAL, "\"%s\" is not true or false", src ? src : "(null)");
   return eok();
 }
 
@@ -307,26 +321,26 @@ PRINTF_LIKE(3, 0)
 static Error _vsformat(char *s, size_t n, const char *fmt, va_list argp) {
   int len = vsnprintf(s, n, fmt, argp);
   if (len < 0)
-    return enew(EINVAL, "unable to format \"%s\"", fmt);
+    return enew_printf(EINVAL, "unable to format \"%s\"", fmt);
   if ((size_t)len >= n)
-    return enew(ENOSPC, "output needs %d bytes but only %zu fit", len, n);
+    return enew_printf(ENOSPC, "output needs %d bytes but only %zu fit", len, n);
   return eok();
 }
 
-Error cstr_format(char **out, const char *fmt, ...) {
+Error cstr_printf(char **out, const char *fmt, ...) {
   if (!out)
-    return enew(EINVAL, "out is null");
+    return enew_printf(EINVAL, "out is null");
   *out = NULL;
   va_list argp;
   va_start(argp, fmt);
   int n = vsnprintf(NULL, 0, fmt, argp);
   va_end(argp);
   if (n < 0)
-    return enew(EINVAL, "unable to format \"%s\"", fmt);
+    return enew_printf(EINVAL, "unable to format \"%s\"", fmt);
 
   char *s = malloc((size_t)n + 1);
   if (!s)
-    return enew(ENOMEM, "unable to allocate %d bytes for \"%s\"", n + 1, fmt);
+    return enew_printf(ENOMEM, "unable to allocate %d bytes for \"%s\"", n + 1, fmt);
 
   va_start(argp, fmt);
   Error e = _vsformat(s, (size_t)n + 1, fmt, argp);
@@ -339,14 +353,53 @@ Error cstr_format(char **out, const char *fmt, ...) {
   return eok();
 }
 
-Error cstr_sformat(char *s, size_t n, const char *fmt, ...) {
+Error cstr_sprintf(char *s, size_t n, const char *fmt, ...) {
   if (!s && n)
-    return enew(EINVAL, "s is null");
+    return enew_printf(EINVAL, "s is null");
   va_list argp;
   va_start(argp, fmt);
   Error e = _vsformat(s, n, fmt, argp);
   va_end(argp);
   return e;
+}
+
+static Error _cstrCount(void *ctx, const char *buf, size_t n) {
+  (void)buf;
+  *(size_t *)ctx += n;
+  return eok();
+}
+
+Error cstr_format_(char **out, const char *fmt, const FormatArg *args,
+                   size_t nargs) {
+  if (!out)
+    return enew_printf(EINVAL, "out is null");
+  *out = NULL;
+  size_t n = 0;
+  Error e = io_format((Writer){_cstrCount, &n}, fmt, args, nargs);
+  if (!e.ok)
+    return e;
+  char *s = malloc(n + 1);
+  if (!s)
+    return enew_printf(ENOMEM, "unable to allocate %zu bytes for \"%s\"", n + 1,
+                       fmt);
+  Scratch sc = Scratch_init(s, n + 1);
+  e = io_format(Scratch_writer(&sc), fmt, args, nargs);
+  if (!e.ok) {
+    free(s);
+    return e;
+  }
+  *out = s;
+  return eok();
+}
+
+Error cstr_sformat_(char *s, size_t n, const char *fmt, const FormatArg *args,
+                    size_t nargs) {
+  if (!s && n)
+    return enew_printf(EINVAL, "s is null");
+  if (!n)
+    return enew_printf(ENOSPC, "no room for any output");
+  Scratch sc = Scratch_init(s, n);
+  return io_format(Scratch_writer(&sc), fmt, args, nargs);
 }
 
 // One unit of `{:?}` output: a valid UTF-8 sequence (passed through), or a
@@ -477,10 +530,10 @@ static Error _zstrCopy(zstr z, char *stack, size_t cap, char **out) {
     return eok();
   size_t n = z.len > 0 ? (size_t)z.len : 0;
   if (memchr(z.p, 0, n))
-    return enew(EINVAL, "a number can't contain a NUL byte");
+    return enew_printf(EINVAL, "a number can't contain a NUL byte");
   char *s = n < cap ? stack : malloc(n + 1);
   if (!s)
-    return enew(ENOMEM, "unable to allocate %zu bytes", n + 1);
+    return enew_printf(ENOMEM, "unable to allocate %zu bytes", n + 1);
   memcpy(s, z.p, n);
   s[n] = 0;
   *out = s;
@@ -518,7 +571,7 @@ static Error _zstrSplit(zstr *s, const char *at, size_t dn, zstr *tok) {
   size_t n = s->len > 0 ? (size_t)s->len : 0;
   if (!s->p || n == 0) {
     *tok = (zstr){0, NULL};
-    return enew(ENOENT, "no more tokens");
+    return enew_printf(ENOENT, "no more tokens");
   }
   char *p = s->p;
   if (!at) {
@@ -534,7 +587,7 @@ static Error _zstrSplit(zstr *s, const char *at, size_t dn, zstr *tok) {
 
 Error zstrchr(zstr *s, int c, zstr *tok) {
   if (!s || !tok)
-    return enew(EINVAL, "zstrchr needs a string and a token");
+    return enew_printf(EINVAL, "zstrchr needs a string and a token");
   size_t n = s->len > 0 ? (size_t)s->len : 0;
   const char *at = s->p && n ? memchr(s->p, (unsigned char)c, n) : NULL;
   return _zstrSplit(s, at, 1, tok);
@@ -546,7 +599,7 @@ static int _zstrIsDelim(const char *delims, char c) {
 
 Error zstrtok(zstr *s, const char *delims, zstr *tok) {
   if (!s || !tok || !delims)
-    return enew(EINVAL, "zstrtok needs a string, a token and delimiters");
+    return enew_printf(EINVAL, "zstrtok needs a string, a token and delimiters");
   size_t n = s->p && s->len > 0 ? (size_t)s->len : 0, i = 0;
   while (i < n && _zstrIsDelim(delims, s->p[i]))
     i++;
@@ -554,7 +607,7 @@ Error zstrtok(zstr *s, const char *delims, zstr *tok) {
     if (s->p)
       *s = (zstr){0, s->p + n};
     *tok = (zstr){0, NULL};
-    return enew(ENOENT, "no more tokens");
+    return enew_printf(ENOENT, "no more tokens");
   }
   size_t j = i;
   while (j < n && !_zstrIsDelim(delims, s->p[j]))
@@ -568,7 +621,7 @@ Error zstrtok(zstr *s, const char *delims, zstr *tok) {
 
 Error zstrstr(zstr *s, const char *delim, zstr *tok) {
   if (!s || !tok || !delim || !*delim)
-    return enew(EINVAL, "zstrstr needs a string, a token and a delimiter");
+    return enew_printf(EINVAL, "zstrstr needs a string, a token and a delimiter");
   size_t n = s->len > 0 ? (size_t)s->len : 0, dn = strlen(delim);
   const char *at = NULL;
   if (s->p && n >= dn) {
@@ -584,7 +637,7 @@ Error zstrstr(zstr *s, const char *delim, zstr *tok) {
 
 Error zstr_format(Writer w, const zstr *v, FormatSpec spec) {
   if (spec.type != 0 && spec.type != 's' && spec.type != '?')
-    return enew(EINVAL, "'%c' is not a format for zstr", spec.type);
+    return enew_printf(EINVAL, "'%c' is not a format for zstr", spec.type);
   if (spec.type == '?')
     return cstr_debug(w, v && v->p && v->len > 0 ? v->p : "",
                       v && v->p && v->len > 0 ? (size_t)v->len : 0, spec);
@@ -751,27 +804,56 @@ static void cstr_null_args(void) {
   ASSERT_EQ(e.code, EINVAL);
   e = cstr_to_sizet(NULL, &n);
   assert(!e.ok);
-  e = cstr_format(NULL, "x");
+  e = cstr_printf(NULL, "x");
   assert(!e.ok);
   ASSERT_EQ(e.code, EINVAL);
-  e = cstr_sformat(NULL, 4, "x");
+  e = cstr_sprintf(NULL, 4, "x");
   assert(!e.ok);
   ASSERT_EQ(e.code, EINVAL);
 }
 
 static void cstr_formats(void) {
   char *s = NULL;
-  assert(cstr_format(&s, "%s-%d", "ab", 5).ok);
+  assert(cstr_printf(&s, "%s-%d", "ab", 5).ok);
   assert(s && !strcmp(s, "ab-5"));
   free(s);
 
   char buf[6];
-  assert(cstr_sformat(buf, sizeof buf, "%d", 12345).ok);
+  assert(cstr_sprintf(buf, sizeof buf, "%d", 12345).ok);
   assert(!strcmp(buf, "12345"));
-  Error e = cstr_sformat(buf, sizeof buf, "%d", 123456);
+  Error e = cstr_sprintf(buf, sizeof buf, "%d", 123456);
   assert(!e.ok);
   ASSERT_EQ(e.code, ENOSPC);
   assert(buf[sizeof buf - 1] == 0); // still NUL-terminated
+}
+
+static void cstr_formats_braces(void) {
+  char *s = NULL;
+  assert(cstr_format(&s, "{}-{:>3}", "ab", 5).ok);
+  assert(s && !strcmp(s, "ab-  5"));
+  free(s);
+  assert(cstr_format(&s, "plain 100%").ok);
+  assert(!strcmp(s, "plain 100%"));
+  free(s);
+
+  Error e = cstr_format(&s, "{} {}", 1); // bad format: s stays NULL
+  assert(!e.ok && s == NULL);
+  ASSERT_EQ(e.code, EINVAL);
+  efree(&e);
+  e = cstr_format(NULL, "x");
+  ASSERT_EQ(e.code, EINVAL);
+
+  char buf[6];
+  assert(cstr_sformat(buf, sizeof buf, "{}", 12345).ok);
+  assert(!strcmp(buf, "12345"));
+  e = cstr_sformat(buf, sizeof buf, "{}", 123456);
+  assert(!e.ok);
+  ASSERT_EQ(e.code, ENOSPC);
+  assert(buf[sizeof buf - 1] == 0); // still NUL-terminated
+  e = cstr_sformat(NULL, 4, "x");
+  ASSERT_EQ(e.code, EINVAL);
+  e = cstr_sformat(buf, 0, "x");
+  ASSERT_EQ(e.code, ENOSPC);
 }
 
 static Error zstr_capture(void *p, const char *b, size_t n) {
@@ -946,6 +1028,7 @@ static int cstr_tests(void) {
       T(cstr_to_bools),
       T(cstr_to_generic),
       T(cstr_formats),
+      T(cstr_formats_braces),
       T(cstr_null_args),
       T(cstr_zstr_format),
       T(cstr_zstr_split),
