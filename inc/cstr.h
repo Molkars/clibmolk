@@ -107,6 +107,25 @@ CSTR_TO_TYPES(ZSTR_DECLARE_TO_)
   _Generic((dst), CSTR_TO_TYPES(ZSTR_TO_ASSOC_) struct zstr_no_parse_ *:       \
                zstr_to_int)((z), (dst))
 
+/// Tokenizing: split the next token off the front of `*s`. `tok` gets the bytes
+/// before the first delimiter and `*s` is advanced past that delimiter, so
+/// calling again gives the next token. Nothing is copied; `tok` points into the
+/// original buffer. If there is no delimiter the rest of `*s` is the last
+/// token and `*s` becomes empty. `ENOENT` (and `tok` empty, `*s` unchanged)
+/// once `*s` is empty or NULL, which ends a loop; so "a;b" is two tokens, "a;;b"
+/// is three (the middle one empty), and "a;" is one (no trailing empty token).
+/// `tok` may be `s` itself. Both arguments must be non-NULL (`EINVAL`)
+/// ```
+/// zstr s = {11, "123;456;789"}, t;
+/// while (zstrchr(&s, ';', &t).ok)
+///   etry(zstr_to_int(t, &v));
+/// ```
+NODISCARD Error zstrchr(zstr *s, int c, zstr *tok);
+
+/// Like `zstrchr`, but the delimiter is the NUL-terminated string `delim`
+/// (`EINVAL` if it is NULL or empty)
+NODISCARD Error zstrstr(zstr *s, const char *delim, zstr *tok);
+
 #endif // MOLKIE_CSTR_H
 
 #if defined(MOLKIE_CSTR_IMPL) && !defined(MOLKIE_CSTR_IMPL_DONE)
@@ -478,6 +497,50 @@ Error zstr_to_sizet(zstr z, size_t *dst) {
   return e;
 }
 
+// Shared by zstrchr and zstrstr: `at` is where the `dn`-byte delimiter was
+// found in `*s`, or NULL if it wasn't (the rest is then the last token)
+static Error _zstrSplit(zstr *s, const char *at, size_t dn, zstr *tok) {
+  size_t n = s->len > 0 ? (size_t)s->len : 0;
+  if (!s->p || n == 0) {
+    *tok = (zstr){0, NULL};
+    return enew(ENOENT, "no more tokens");
+  }
+  char *p = s->p;
+  if (!at) {
+    *tok = (zstr){(int)n, p};
+    *s = (zstr){0, p + n};
+    return eok();
+  }
+  size_t used = (size_t)(at - p) + dn;
+  *tok = (zstr){(int)(at - p), p};
+  *s = (zstr){(int)(n - used), p + used};
+  return eok();
+}
+
+Error zstrchr(zstr *s, int c, zstr *tok) {
+  if (!s || !tok)
+    return enew(EINVAL, "zstrchr needs a string and a token");
+  size_t n = s->len > 0 ? (size_t)s->len : 0;
+  const char *at = s->p && n ? memchr(s->p, (unsigned char)c, n) : NULL;
+  return _zstrSplit(s, at, 1, tok);
+}
+
+Error zstrstr(zstr *s, const char *delim, zstr *tok) {
+  if (!s || !tok || !delim || !*delim)
+    return enew(EINVAL, "zstrstr needs a string, a token and a delimiter");
+  size_t n = s->len > 0 ? (size_t)s->len : 0, dn = strlen(delim);
+  const char *at = NULL;
+  if (s->p && n >= dn) {
+    for (size_t i = 0; i + dn <= n; i++) {
+      if (s->p[i] == delim[0] && memcmp(s->p + i, delim, dn) == 0) {
+        at = s->p + i;
+        break;
+      }
+    }
+  }
+  return _zstrSplit(s, at, dn, tok);
+}
+
 Error zstr_format(Writer w, const zstr *v, FormatSpec spec) {
   if (spec.type != 0 && spec.type != 's' && spec.type != '?')
     return enew(EINVAL, "'%c' is not a format for zstr", spec.type);
@@ -727,6 +790,43 @@ static void cstr_zstr_format(void) {
 #undef ZCHECK
 }
 
+static void cstr_zstr_split(void) {
+  char buf[] = "123;456;;789";
+  zstr s = {(int)strlen(buf), buf}, t;
+  int v;
+  assert(zstrchr(&s, ';', &t).ok && t.len == 3 && t.p == buf);
+  assert(zstr_to_int(t, &v).ok && v == 123 && s.len == 8 && s.p == buf + 4);
+  assert(zstrchr(&s, ';', &t).ok && zstr_to_int(t, &v).ok && v == 456);
+  assert(zstrchr(&s, ';', &t).ok && t.len == 0 && s.len == 3);
+  assert(zstrchr(&s, ';', &t).ok && zstr_to_int(t, &v).ok && v == 789);
+  assert(s.len == 0);
+  assert(zstrchr(&s, ';', &t).code == ENOENT && t.len == 0);
+  zstr tr = {2, "a;"};
+  assert(zstrchr(&tr, ';', &t).ok && t.len == 1);
+  assert(zstrchr(&tr, ';', &t).code == ENOENT);
+  zstr nul = {3, "a\0b"};
+  assert(zstrchr(&nul, 'x', &t).ok && t.len == 3 && nul.len == 0);
+  zstr al = {3, "a,b"};
+  assert(zstrchr(&al, ',', &al).ok && al.len == 1 && al.p[0] == 'b');
+  assert(zstrchr(NULL, ',', &t).code == EINVAL);
+  assert(zstrchr(&al, ',', NULL).code == EINVAL);
+  zstr n0 = {3, NULL};
+  assert(zstrchr(&n0, ',', &t).code == ENOENT);
+
+  zstr w = {10, "a, b, , cd"};
+  assert(zstrstr(&w, ", ", &t).ok && t.len == 1 && t.p[0] == 'a');
+  assert(zstrstr(&w, ", ", &t).ok && t.len == 1 && t.p[0] == 'b');
+  assert(zstrstr(&w, ", ", &t).ok && t.len == 0);
+  assert(zstrstr(&w, ", ", &t).ok && t.len == 2 && w.len == 0);
+  assert(zstrstr(&w, ", ", &t).code == ENOENT);
+  zstr cut = {2, "a, b"}; // len cuts the delimiter off: not found
+  assert(zstrstr(&cut, ", b", &t).ok && t.len == 2 && cut.len == 0);
+  zstr c2 = {2, "a,"};
+  assert(zstrstr(&c2, ", ", &t).ok && t.len == 2);
+  assert(zstrstr(&c2, "", &t).code == EINVAL);
+  assert(zstrstr(&c2, NULL, &t).code == EINVAL);
+}
+
 static void cstr_zstr_to(void) {
   char raw[] = {'1', '2', '3', '4'}; // no NUL
   size_t n = 0;
@@ -780,6 +880,7 @@ static int cstr_tests(void) {
       T(cstr_formats),
       T(cstr_null_args),
       T(cstr_zstr_format),
+      T(cstr_zstr_split),
       T(cstr_zstr_to),
   };
   size_t n = sizeof tests / sizeof *tests, passed = 0;
