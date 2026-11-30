@@ -86,6 +86,27 @@ typedef struct {
 #define IO_FORMAT_EXT_CSTR(X) X(zstr)
 IO_FORMAT_DEFINE(zstr)
 
+/// 1 if `z` is one or more ASCII digits (`len` bytes, no NUL needed), else 0
+int zstr_isdigits(zstr z);
+
+/// Like `cstr_to_*`, for a counted string: all `z.len` bytes are the number, so
+/// `p` needn't be NUL-terminated, and a NUL inside is not a number (`EINVAL`,
+/// it is not cut short). A NULL `p` or `len <= 0` is `EINVAL` too. Same syntax,
+/// `ERANGE` and untouched-`dst`-on-error rules as `cstr_to_*`. `ENOMEM` if a
+/// long `z` needs a copy that can't be allocated
+NODISCARD Error zstr_to_sizet(zstr z, size_t *dst);
+
+/// `zstr_to_<name>(zstr, T *)` for each (T, name) in CSTR_TO_TYPES, or let the
+/// destination pick: `zstr_to(z, &n)`
+#define ZSTR_DECLARE_TO_(T, N) Error zstr_to_##N(zstr z, T *dst);
+CSTR_TO_TYPES(ZSTR_DECLARE_TO_)
+#undef ZSTR_DECLARE_TO_
+
+#define ZSTR_TO_ASSOC_(T, N) T *: zstr_to_##N,
+#define zstr_to(z, dst)                                                        \
+  _Generic((dst), CSTR_TO_TYPES(ZSTR_TO_ASSOC_) struct zstr_no_parse_ *:       \
+               zstr_to_int)((z), (dst))
+
 #endif // MOLKIE_CSTR_H
 
 #if defined(MOLKIE_CSTR_IMPL) && !defined(MOLKIE_CSTR_IMPL_DONE)
@@ -403,6 +424,60 @@ Error cstr_debug(Writer w, const char *src, size_t n, FormatSpec spec) {
   return e;
 }
 
+int zstr_isdigits(zstr z) {
+  if (!z.p || z.len <= 0)
+    return 0;
+  for (int i = 0; i < z.len; i++) {
+    if (!isdigit((unsigned char)z.p[i]))
+      return 0;
+  }
+  return 1;
+}
+
+// A NUL-terminated copy of `z` for the cstr parsers: in `stack` if it fits,
+// else malloc'd (`*out != stack`, free it). `*out` is NULL for a NULL `z.p`. A
+// NUL inside `z` is EINVAL: the parser would stop there and accept a prefix
+static Error _zstrCopy(zstr z, char *stack, size_t cap, char **out) {
+  *out = NULL;
+  if (!z.p)
+    return eok();
+  size_t n = z.len > 0 ? (size_t)z.len : 0;
+  if (memchr(z.p, 0, n))
+    return enew(EINVAL, "a number can't contain a NUL byte");
+  char *s = n < cap ? stack : malloc(n + 1);
+  if (!s)
+    return enew(ENOMEM, "unable to allocate %zu bytes", n + 1);
+  memcpy(s, z.p, n);
+  s[n] = 0;
+  *out = s;
+  return eok();
+}
+
+#define ZSTR_TO_(T, N)                                                         \
+  Error zstr_to_##N(zstr z, T *dst) {                                          \
+    char stack[64], *s;                                                        \
+    Error e = _zstrCopy(z, stack, sizeof stack, &s);                           \
+    if (!e.ok)                                                                 \
+      return e;                                                                \
+    e = cstr_to_##N(s, dst);                                                   \
+    if (s != stack)                                                            \
+      free(s);                                                                 \
+    return e;                                                                  \
+  }
+CSTR_TO_TYPES(ZSTR_TO_)
+#undef ZSTR_TO_
+
+Error zstr_to_sizet(zstr z, size_t *dst) {
+  char stack[64], *s;
+  Error e = _zstrCopy(z, stack, sizeof stack, &s);
+  if (!e.ok)
+    return e;
+  e = cstr_to_sizet(s, dst);
+  if (s != stack)
+    free(s);
+  return e;
+}
+
 Error zstr_format(Writer w, const zstr *v, FormatSpec spec) {
   if (spec.type != 0 && spec.type != 's' && spec.type != '?')
     return enew(EINVAL, "'%c' is not a format for zstr", spec.type);
@@ -652,6 +727,48 @@ static void cstr_zstr_format(void) {
 #undef ZCHECK
 }
 
+static void cstr_zstr_to(void) {
+  char raw[] = {'1', '2', '3', '4'}; // no NUL
+  size_t n = 0;
+  assert(zstr_to_sizet((zstr){3, raw}, &n).ok && n == 123);
+  int i = 0;
+  assert(zstr_to_int((zstr){4, "-42x"}, &i).code == EINVAL && i == 0);
+  assert(zstr_to_int((zstr){3, "-42x"}, &i).ok && i == -42);
+  assert(zstr_to(((zstr){2, raw}), &i).ok && i == 12);
+  unsigned u = 0;
+  assert(zstr_to(((zstr){4, raw}), &u).ok && u == 1234);
+  double d = 0;
+  assert(zstr_to(((zstr){6, "1.5e2!"}), &d).code == EINVAL);
+  assert(zstr_to(((zstr){5, "1.5e2!"}), &d).ok && d == 150.0);
+  bool b = false;
+  assert(zstr_to(((zstr){4, "true!"}), &b).ok && b);
+  assert(zstr_to(((zstr){5, "true!"}), &b).code == EINVAL);
+  short sh = 7;
+  assert(zstr_to(((zstr){5, "99999"}), &sh).code == ERANGE && sh == 7);
+  // a NUL inside is not a number, not a shorter number
+  assert(zstr_to_int((zstr){3, "1\0" "2"}, &i).code == EINVAL);
+  // empty, NULL, bad dst
+  assert(zstr_to_int((zstr){0, raw}, &i).code == EINVAL);
+  assert(zstr_to_int((zstr){-1, raw}, &i).code == EINVAL);
+  assert(zstr_to_int((zstr){3, NULL}, &i).code == EINVAL);
+  assert(zstr_to_sizet((zstr){3, NULL}, &n).code == EINVAL);
+  assert(zstr_to_int((zstr){3, raw}, NULL).code == EINVAL);
+  // longer than the stack copy
+  char big[200];
+  memset(big, '0', sizeof big);
+  big[199] = '7';
+  assert(zstr_to_sizet((zstr){200, big}, &n).ok && n == 7);
+  assert(zstr_to_int((zstr){200, big}, &i).ok && i == 7);
+  big[0] = 'x';
+  assert(zstr_to_int((zstr){200, big}, &i).code == EINVAL);
+  assert(zstr_isdigits((zstr){3, raw}));
+  assert(zstr_isdigits((zstr){1, "7x"}));
+  assert(!zstr_isdigits((zstr){2, "7x"}));
+  assert(!zstr_isdigits((zstr){0, raw}));
+  assert(!zstr_isdigits((zstr){3, NULL}));
+  assert(!zstr_isdigits((zstr){2, "7\0"}));
+}
+
 static int cstr_tests(void) {
   static const TestCase tests[] = {
       T(cstr_digits),
@@ -663,6 +780,7 @@ static int cstr_tests(void) {
       T(cstr_formats),
       T(cstr_null_args),
       T(cstr_zstr_format),
+      T(cstr_zstr_to),
   };
   size_t n = sizeof tests / sizeof *tests, passed = 0;
   for (size_t i = 0; i < n; i++)
