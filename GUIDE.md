@@ -167,6 +167,26 @@ Error e = io_forward(dst, src);
 if (!e.ok) { efprint(&e, stderr); efree(&e); }
 ```
 
+### Directories
+
+Same shape as `io_open` / `io_close`, over `DIR *` (needs POSIX `<dirent.h>`).
+
+```c
+DIR *d;
+const struct dirent *ent;
+etry(io_diropen(&d, "some/dir"));
+edefer(io_dirclose, d);
+for (;;) {
+  etry(io_dirread(d, &ent));       // ent = NULL at the end (still ok)
+  if (!ent) break;
+  // use ent->d_name now: copy it to keep it past the next io_dirread
+}
+```
+
+- `.` and `..` are skipped; order is unspecified.
+- `io_dirrewind(d)` starts over. `io_dirclose` closes even on failure.
+- `io_diropen` on a non-directory is `ENOTDIR`; errors name the path.
+
 ### Writer and Reader
 
 A `Writer` is one callback plus a context pointer. It is never modified, so

@@ -2,6 +2,7 @@
 #define MOLKIE_IO_H
 
 #include <assert.h>
+#include <dirent.h>
 #include <errno.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -35,6 +36,21 @@ NODISCARD Error io_read(FILE *f, char *buf, size_t bufsz, size_t *nRead);
 NODISCARD Error io_forward(FILE *dst, FILE *src);
 /// flushes [f]; a null [f] is EINVAL (not "flush everything")
 NODISCARD Error io_flush(FILE *f);
+
+/// opens the directory [path] and stores the handle in [*out]. [*out] is null
+/// on failure. Retries on EINTR; a [path] that is not a directory is ENOTDIR
+NODISCARD Error io_diropen(DIR **out, const char *path);
+/// closes [d]. [d] is closed even when this fails, so never close it again. A
+/// null [d] is EINVAL
+NODISCARD Error io_dirclose(DIR *d);
+/// stores the next entry of [d] in [*ent], or null once the directory is
+/// exhausted (an ok result). `.` and `..` are skipped, order is unspecified.
+/// [*ent] is null on failure too. The entry is only valid until the next
+/// `io_dirread` / `io_dirrewind` / `io_dirclose` on [d]: copy what you need.
+/// Only `d_name` is portable; `d_ino` is POSIX, `d_type` is not
+NODISCARD Error io_dirread(DIR *d, const struct dirent **ent);
+/// starts the enumeration of [d] over. A null [d] is EINVAL
+NODISCARD Error io_dirrewind(DIR *d);
 
 // ---------------------------------------------------------------------------
 // Writer / Reader: byte sinks and sources. Both are tiny values (a callback and
@@ -576,6 +592,72 @@ Error io_forward(FILE *dst, FILE *src) {
   } while (nRead == sizeof buf);
 end:
   return eret;
+}
+
+Error io_diropen(DIR **out, const char *path) {
+  if (!out)
+    return enew_printf(EINVAL, "out is null");
+  *out = NULL;
+  if (!path)
+    return enew_printf(EINVAL, "path is null");
+
+  DIR *d;
+  do {
+    errno = 0;
+    d = opendir(path);
+  } while (!d && errno == EINTR);
+  if (!d) {
+    if (!errno)
+      errno = EIO;
+    return eerrno_printf("unable to open directory %s", path);
+  }
+  *out = d;
+  return eok();
+}
+
+Error io_dirclose(DIR *d) {
+  if (!d)
+    return enew_printf(EINVAL, "directory is null");
+  // not retried on EINTR: the handle is gone after closedir, whatever it returns
+  errno = 0;
+  if (closedir(d) == 0)
+    return eok();
+  if (!errno)
+    errno = EIO;
+  return eerrno_printf("unable to close directory");
+}
+
+Error io_dirread(DIR *d, const struct dirent **ent) {
+  if (!ent)
+    return enew_printf(EINVAL, "ent is null");
+  *ent = NULL;
+  if (!d)
+    return enew_printf(EINVAL, "directory is null");
+
+  for (;;) {
+    // readdir returns null for both the end and an error: only errno tells
+    errno = 0;
+    struct dirent *e = readdir(d);
+    if (!e) {
+      if (!errno || errno == ENOENT) // ENOENT: dir removed mid-walk, treat as end
+        return eok();
+      if (errno == EINTR)
+        continue;
+      return eerrno_printf("unable to read directory");
+    }
+    const char *n = e->d_name;
+    if (n[0] == '.' && (!n[1] || (n[1] == '.' && !n[2])))
+      continue;
+    *ent = e;
+    return eok();
+  }
+}
+
+Error io_dirrewind(DIR *d) {
+  if (!d)
+    return enew_printf(EINVAL, "directory is null");
+  rewinddir(d);
+  return eok();
 }
 
 // ---- Writer / Reader ------------------------------------------------------
@@ -1240,6 +1322,7 @@ void ectx_format(Error *e, const char *fmt, const FormatArg *args,
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "test.h"
@@ -1538,6 +1621,116 @@ IO_TEST(io_close_cases) {
   etry(io_open(&full, "/dev/full", "w"));
   etry(io_write(full, "x", 1, NULL));
   etry(expect_fail(io_close(full), ENOSPC));
+end:
+  return eret;
+}
+
+IO_TEST(io_dir_enumerate) {
+  Error eret = eok();
+  char root[] = "/tmp/io_dir_XXXXXX";
+  char a[64], b[64], sub[64];
+  DIR *d = NULL;
+  const struct dirent *ent = (const struct dirent *)1;
+  int seenA = 0, seenB = 0, seenSub = 0, total = 0;
+  FILE *f;
+  expect(mkdtemp(root));
+  snprintf(a, sizeof a, "%s/a.txt", root);
+  snprintf(b, sizeof b, "%s/b.txt", root);
+  snprintf(sub, sizeof sub, "%s/sub", root);
+  f = fopen(a, "w");
+  expect(f);
+  fclose(f);
+  f = fopen(b, "w");
+  expect(f);
+  fclose(f);
+  expect(mkdir(sub, 0700) == 0);
+
+  for (int pass = 0; pass < 2; pass++) { // second pass: after a rewind
+    seenA = seenB = seenSub = total = 0;
+    if (pass == 0) {
+      etry(io_diropen(&d, root));
+      expect(d);
+    } else {
+      etry(io_dirrewind(d));
+    }
+    for (;;) {
+      etry(io_dirread(d, &ent));
+      if (!ent)
+        break;
+      total++;
+      seenA += !strcmp(ent->d_name, "a.txt");
+      seenB += !strcmp(ent->d_name, "b.txt");
+      seenSub += !strcmp(ent->d_name, "sub");
+    }
+    expect(total == 3 && seenA == 1 && seenB == 1 && seenSub == 1); // no . / ..
+    etry(io_dirread(d, &ent)); // stays at the end
+    expect(ent == NULL);
+  }
+  etry(io_dirclose(d));
+  d = NULL;
+end:
+  if (d)
+    ejoin(&eret, io_dirclose(d));
+  remove(a);
+  remove(b);
+  rmdir(sub);
+  rmdir(root);
+  return eret;
+}
+
+IO_TEST(io_dir_empty) {
+  Error eret = eok();
+  char root[] = "/tmp/io_dir_XXXXXX";
+  DIR *d = NULL;
+  const struct dirent *ent = (const struct dirent *)1;
+  expect(mkdtemp(root));
+  etry(io_diropen(&d, root));
+  etry(io_dirread(d, &ent));
+  expect(ent == NULL);
+  etry(io_dirclose(d));
+  d = NULL;
+end:
+  if (d)
+    ejoin(&eret, io_dirclose(d));
+  rmdir(root);
+  return eret;
+}
+
+IO_TEST(io_diropen_errors) {
+  Error eret = eok();
+  DIR *d = (DIR *)1;
+  etry(expect_fail(io_diropen(&d, "/nonexistent/dir"), ENOENT));
+  expect(d == NULL);
+  d = (DIR *)1;
+  etry(expect_fail(io_diropen(&d, "/dev/null"), ENOTDIR));
+  expect(d == NULL);
+  etry(expect_fail(io_diropen(&d, NULL), EINVAL));
+  etry(expect_fail(io_diropen(NULL, "/tmp"), EINVAL));
+end:
+  return eret;
+}
+
+IO_TEST(io_diropen_error_names_path) {
+  Error eret = eok();
+  DIR *d;
+  Error e = io_diropen(&d, "/nonexistent/x");
+  expect(!e.ok && strstr(e.msg, "/nonexistent/x"));
+  efree(&e);
+end:
+  return eret;
+}
+
+IO_TEST(io_dir_null_args) {
+  Error eret = eok();
+  const struct dirent *ent = (const struct dirent *)1;
+  DIR *d = NULL;
+  etry(expect_fail(io_dirclose(NULL), EINVAL));
+  etry(expect_fail(io_dirread(NULL, &ent), EINVAL));
+  expect(ent == NULL);
+  etry(expect_fail(io_dirrewind(NULL), EINVAL));
+  etry(io_diropen(&d, "/"));
+  etry(expect_fail(io_dirread(d, NULL), EINVAL));
+  etry(io_dirclose(d));
 end:
   return eret;
 }
@@ -2078,6 +2271,11 @@ static int io_tests(void) {
       T(io_open_errors),
       T(io_open_error_names_path),
       T(io_close_cases),
+      T(io_dir_enumerate),
+      T(io_dir_empty),
+      T(io_diropen_errors),
+      T(io_diropen_error_names_path),
+      T(io_dir_null_args),
       T(io_defer_close),
       T(io_writer_scratch),
       T(io_writer_scratch_full),
