@@ -370,6 +370,10 @@ overflow is `ERANGE`, underflow rounds to 0. Bool is exactly `true`/`false`.
 `EINVAL` if it isn't a number, `ERANGE` if it doesn't fit; `dst` is untouched
 on error.
 
+`zstr` is a counted string (`{len, p}`, no NUL needed). `zstrcmp(a, b)` is
+`strcmp` for it: unsigned bytes, NULs are data, a prefix sorts first.
+`zcstrcmp(z, "lit")` compares against a NUL-terminated string.
+
 ```c
 char *s;
 etry(cstr_printf(&s, "%s-%d", a, 3)); // malloc'd, you free(s)

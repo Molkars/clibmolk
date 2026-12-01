@@ -121,6 +121,15 @@ IO_FORMAT_DEFINE(zstr)
 /// 1 if `z` is one or more ASCII digits (`len` bytes, no NUL needed), else 0
 int zstr_isdigits(zstr z);
 
+/// `strcmp` for counted strings: <0, 0 or >0 as `a` sorts before, equal to or
+/// after `b`. Compares `len` bytes as unsigned chars, so NULs are ordinary
+/// data, and a proper prefix sorts first. A NULL `p` or `len <= 0` is empty
+int zstrcmp(zstr a, zstr b);
+
+/// Like `zstrcmp`, against the NUL-terminated `s` (NULL is empty). A NUL inside
+/// `z` is data, so it sorts after the end of `s`: {3, "a\0b"} > "a"
+int zcstrcmp(zstr z, const char *s);
+
 /// Like `cstr_to_*`, for a counted string: all `z.len` bytes are the number, so
 /// `p` needn't be NUL-terminated, and a NUL inside is not a number (`EINVAL`,
 /// it is not cut short). A NULL `p` or `len <= 0` is `EINVAL` too. Same syntax,
@@ -640,6 +649,19 @@ Error zstr_to_sizet(zstr z, size_t *dst) {
   return zstr_to_sizet_ex(z, dst, 10);
 }
 
+int zstrcmp(zstr a, zstr b) {
+  size_t an = a.p && a.len > 0 ? (size_t)a.len : 0;
+  size_t bn = b.p && b.len > 0 ? (size_t)b.len : 0;
+  int c = memcmp(an && bn ? a.p : "", an && bn ? b.p : "", an < bn ? an : bn);
+  if (c)
+    return c;
+  return an < bn ? -1 : an > bn;
+}
+
+int zcstrcmp(zstr z, const char *s) {
+  return zstrcmp(z, (zstr){s ? (int)strlen(s) : 0, (char *)s});
+}
+
 // Shared by zstrchr and zstrstr: `at` is where the `dn`-byte delimiter was
 // found in `*s`, or NULL if it wasn't (the rest is then the last token)
 static Error _zstrSplit(zstr *s, const char *at, size_t dn, zstr *tok) {
@@ -1061,6 +1083,33 @@ static void cstr_zstr_split(void) {
   assert(zstrstr(&c2, NULL, &t).code == EINVAL);
 }
 
+static void cstr_zstr_cmp(void) {
+  zstr ab = {2, "ab"}, abc = {3, "abc"}, abd = {3, "abd"}, e = {0, NULL};
+  assert(zstrcmp(ab, ab) == 0);
+  assert(zstrcmp(ab, abc) < 0 && zstrcmp(abc, ab) > 0);
+  assert(zstrcmp(abc, abd) < 0 && zstrcmp(abd, abc) > 0);
+  assert(zstrcmp(e, e) == 0 && zstrcmp(e, ab) < 0 && zstrcmp(ab, e) > 0);
+  zstr neg = {-1, "x"}, nul = {3, NULL};
+  assert(zstrcmp(neg, e) == 0 && zstrcmp(nul, e) == 0);
+  zstr cut = {2, "abz"}; // len bounds the compare
+  assert(zstrcmp(cut, ab) == 0);
+  zstr n1 = {3, "a\0b"}, n2 = {3, "a\0c"}; // NUL is data
+  assert(zstrcmp(n1, n2) < 0 && zstrcmp(n1, n1) == 0);
+  zstr hi = {1, "\xff"}, lo = {1, "a"}; // unsigned order
+  assert(zstrcmp(hi, lo) > 0);
+}
+
+static void cstr_zcstrcmp(void) {
+  zstr ab = {2, "ab"}, e = {0, NULL}, n = {3, "a\0b"};
+  assert(zcstrcmp(ab, "ab") == 0);
+  assert(zcstrcmp(ab, "abc") < 0 && zcstrcmp(ab, "a") > 0);
+  assert(zcstrcmp(e, "") == 0 && zcstrcmp(e, NULL) == 0);
+  assert(zcstrcmp(e, "a") < 0 && zcstrcmp(ab, NULL) > 0);
+  assert(zcstrcmp(n, "a") > 0);
+  zstr cut = {1, "ab"}; // len bounds the compare
+  assert(zcstrcmp(cut, "a") == 0);
+}
+
 static void cstr_zstr_tok(void) {
   zstr s = {10, "  a, b;;c "}, t;
   assert(zstrtok(&s, " ,;", &t).ok && t.len == 1 && t.p[0] == 'a');
@@ -1144,6 +1193,8 @@ static int cstr_tests(void) {
       T(cstr_null_args),
       T(cstr_zstr_format),
       T(cstr_zstr_split),
+      T(cstr_zstr_cmp),
+      T(cstr_zcstrcmp),
       T(cstr_zstr_tok),
       T(cstr_zstr_to),
   };
