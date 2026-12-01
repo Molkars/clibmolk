@@ -187,6 +187,18 @@ for (;;) {
 - `io_dirrewind(d)` starts over. `io_dirclose` closes even on failure.
 - `io_diropen` on a non-directory is `ENOTDIR`; errors name the path.
 
+### Symlinks
+
+```c
+char target[PATH_MAX];
+size_t n;
+etry(io_readlink("/proc/self/fd/3", target, sizeof target, &n));
+```
+
+- The result is NUL-terminated; `n` (optional) is its length.
+- A target that doesn't fit (NUL included) is `ENAMETOOLONG`, never truncated.
+- A path that isn't a symlink is `EINVAL`; errors name the path.
+
 ### Writer and Reader
 
 A `Writer` is one callback plus a context pointer. It is never modified, so

@@ -52,6 +52,14 @@ NODISCARD Error io_dirread(DIR *d, const struct dirent **ent);
 /// starts the enumeration of [d] over. A null [d] is EINVAL
 NODISCARD Error io_dirrewind(DIR *d);
 
+/// reads the target of the symlink [path] into [buf] as a NUL-terminated
+/// string and stores its length (without the NUL) in [nRead], if non-null.
+/// [buf] gets "" and [nRead] 0 on failure. A target that does not fit in
+/// [bufsz] (counting the NUL) is ENAMETOOLONG, never silently truncated. A
+/// [path] that is not a symlink is EINVAL. Works on `/proc/PID/fd/N`
+NODISCARD Error io_readlink(const char *path, char *buf, size_t bufsz,
+                            size_t *nRead);
+
 // ---------------------------------------------------------------------------
 // Writer / Reader: byte sinks and sources. Both are tiny values (a callback and
 // a context pointer): pass them by value. The callback gets the context, the
@@ -657,6 +665,41 @@ Error io_dirrewind(DIR *d) {
   if (!d)
     return enew_printf(EINVAL, "directory is null");
   rewinddir(d);
+  return eok();
+}
+
+#include <unistd.h>
+
+Error io_readlink(const char *path, char *buf, size_t bufsz, size_t *nRead) {
+  if (nRead)
+    *nRead = 0;
+  if (buf && bufsz)
+    buf[0] = 0;
+  if (!path)
+    return enew_printf(EINVAL, "path is null");
+  if (!buf || !bufsz)
+    return enew_printf(EINVAL, "buf is null or empty");
+
+  ssize_t n;
+  do {
+    errno = 0;
+    n = readlink(path, buf, bufsz);
+  } while (n < 0 && errno == EINTR);
+  if (n < 0) {
+    if (!errno)
+      errno = EIO;
+    return eerrno_printf("unable to read link %s", path);
+  }
+  // readlink truncates silently and a full buffer is indistinguishable from a
+  // truncated one, so require room for the NUL
+  if ((size_t)n >= bufsz) {
+    buf[0] = 0;
+    return enew_printf(ENAMETOOLONG, "target of %s does not fit in %zu bytes",
+                       path, bufsz);
+  }
+  buf[n] = 0;
+  if (nRead)
+    *nRead = (size_t)n;
   return eok();
 }
 
@@ -1735,6 +1778,55 @@ end:
   return eret;
 }
 
+IO_TEST(io_readlink_cases) {
+  Error eret = eok();
+  char root[] = "/tmp/io_rl_XXXXXX";
+  char link[64], file[64], buf[64], tiny[4], fdpath[64];
+  size_t n = 99;
+  FILE *f = NULL;
+  expect(mkdtemp(root));
+  snprintf(link, sizeof link, "%s/l", root);
+  snprintf(file, sizeof file, "%s/f", root);
+  expect(symlink("target/x", link) == 0);
+
+  etry(io_readlink(link, buf, sizeof buf, &n));
+  expect(n == 8 && !strcmp(buf, "target/x"));
+  etry(io_readlink(link, buf, sizeof buf, NULL));
+  expect(!strcmp(buf, "target/x"));
+
+  // exact fit needs room for the NUL
+  etry(expect_fail(io_readlink(link, tiny, sizeof tiny, &n), ENAMETOOLONG));
+  expect(n == 0 && !tiny[0]);
+  etry(io_readlink(link, buf, 9, &n));
+  expect(n == 8);
+  etry(expect_fail(io_readlink(link, buf, 8, &n), ENAMETOOLONG));
+
+  f = fopen(file, "w");
+  expect(f);
+  etry(expect_fail(io_readlink(file, buf, sizeof buf, &n), EINVAL));
+  etry(expect_fail(io_readlink("/nonexistent/x", buf, sizeof buf, &n), ENOENT));
+  etry(expect_fail(io_readlink(NULL, buf, sizeof buf, &n), EINVAL));
+  etry(expect_fail(io_readlink(link, NULL, sizeof buf, &n), EINVAL));
+  etry(expect_fail(io_readlink(link, buf, 0, &n), EINVAL));
+
+  // the /proc/self/fd use case (Linux)
+  snprintf(fdpath, sizeof fdpath, "/proc/self/fd/%d", fileno(f));
+  if (access("/proc/self/fd", F_OK) == 0) {
+    char real[PATH_MAX];
+    expect(realpath(file, real));
+    char got[PATH_MAX];
+    etry(io_readlink(fdpath, got, sizeof got, &n));
+    expect(!strcmp(got, real));
+  }
+
+  fclose(f);
+  unlink(link);
+  unlink(file);
+  rmdir(root);
+end:
+  return eret;
+}
+
 // ---- Writer / Reader ----
 
 static void io_writer_scratch(void) {
@@ -2276,6 +2368,7 @@ static int io_tests(void) {
       T(io_diropen_errors),
       T(io_diropen_error_names_path),
       T(io_dir_null_args),
+      T(io_readlink_cases),
       T(io_defer_close),
       T(io_writer_scratch),
       T(io_writer_scratch_full),
